@@ -11,6 +11,7 @@
 //  * status.json 每 2 秒在后台线程读一次，内容变了才通知界面。
 
 import AppKit
+import ApplicationServices
 import ServiceManagement
 
 // MARK: - 配色
@@ -65,6 +66,7 @@ struct PetStatus: Equatable {
     var detail: String
     var lastActivity: Date?
     var isSample: Bool
+    var activity: MuseActivity? = nil
 
     static let empty = PetStatus(task: "暂无任务", state: .idle,
                                  detail: "还没有收到 Muse 的状态文件", lastActivity: nil, isSample: true)
@@ -103,25 +105,38 @@ enum StatusLoader {
     }
 }
 
-/// 后台每 2 秒读一次；内容没变就不通知界面。
+/// 在后台读状态；内容没变就不通知界面。
 final class StatusStore {
     private(set) var current = PetStatus.empty
     var onChange: ((PetStatus) -> Void)?
     private let queue = DispatchQueue(label: "samoyedpet.status", qos: .utility)
     private var timer: DispatchSourceTimer?
+    private var museStatus = MuseStatus()
 
     func start() {
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now(), repeating: 2.0, leeway: .milliseconds(300))
         t.setEventHandler { [weak self] in self?.poll() }
-        t.resume()
         timer = t
+        schedule(t, startingAt: .now())
+        t.resume()
     }
 
-    func refreshNow() { queue.async { [weak self] in self?.poll() } }
+    func refreshNow() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let timer { schedule(timer, startingAt: .now() + 0.8) }
+            poll()
+        }
+    }
+
+    private func schedule(_ timer: DispatchSourceTimer, startingAt deadline: DispatchTime) {
+        let followsMuse = UserDefaults.standard.bool(forKey: MuseStatus.preference)
+        timer.schedule(deadline: deadline, repeating: followsMuse ? 0.8 : 2,
+                       leeway: .milliseconds(followsMuse ? 100 : 300))
+    }
 
     private func poll() {
-        let s = StatusLoader.load()
+        let s = museStatus.poll() ?? StatusLoader.load()
         DispatchQueue.main.async { [weak self] in
             guard let self = self, s != self.current else { return }
             self.current = s
@@ -185,7 +200,7 @@ final class DogView: NSView {
     private let W = DogView.size.width
     private let H = DogView.size.height
 
-    enum Mode { case working, resting }
+    enum Mode { case working, watching, resting }
 
     private let dog: CGImage?
     private let ground = CALayer()
@@ -308,10 +323,10 @@ final class DogView: NSView {
 
     /// 按模式摆放狗（待机：整只狗；工作：只露出头和胸，坐在笔记本后面）。
     private func layoutDog(_ mode: Mode) {
-        let s: CGFloat = (mode == .working) ? 0.150 : 0.118
+        let s: CGFloat = (mode == .resting) ? 0.118 : 0.150
         let size = 512 * s
         let origin: CGPoint
-        if mode == .working {
+        if mode != .resting {
             origin = CGPoint(x: W / 2 - 257 * s, y: (H - 3) - 492 * s)
         } else {
             origin = CGPoint(x: W / 2 - 257 * s, y: 4 - 17 * s)
@@ -326,16 +341,24 @@ final class DogView: NSView {
         place(lidR, eyeR)
 
         ground.frame = CGRect(x: W / 2 - 19, y: 0.5, width: 38, height: 5)
-        ground.isHidden = (mode == .working)
-        laptop.isHidden = (mode != .working)
+        ground.isHidden = (mode != .resting)
+        laptop.isHidden = (mode == .resting)
         pawL.isHidden = (mode != .working)
         pawR.isHidden = (mode != .working)
     }
 
     // MARK: 状态 → 外观 / 动画
 
-    func apply(_ newState: PetState) {
-        let newMode: Mode = (newState == .running) ? .working : .resting
+    func apply(_ newState: PetState, activity: MuseActivity? = nil) {
+        let newMode: Mode
+        if newState != .running {
+            newMode = .resting
+        } else {
+            switch activity?.kind {
+            case .screen, .read, .updated: newMode = .watching
+            default: newMode = .working
+            }
+        }
         let modeChanged = newMode != mode
         let stateChanged = newState != state
         let previous = state
@@ -345,7 +368,8 @@ final class DogView: NSView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if modeChanged { layoutDog(newMode) }
-        badge.backgroundColor = newState.color.cgColor
+        badge.backgroundColor = (activity?.kind.color ?? newState.color).cgColor
+        screenGlow.backgroundColor = (activity?.kind.color ?? .white).cgColor
         badge.removeAnimation(forKey: "pulse")
         if newState == .running {
             let a = CABasicAnimation(keyPath: "transform.scale")
@@ -402,6 +426,14 @@ final class DogView: NSView {
             glow.fromValue = 1; glow.toValue = 0.45
             glow.duration = 0.9; glow.autoreverses = true; glow.repeatCount = .infinity
             screenGlow.add(glow, forKey: "glow")
+        } else if mode == .watching {
+            let scan = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+            scan.values = [0, -0.05, -0.05, 0.05, 0.05, 0]
+            scan.keyTimes = [0, 0.18, 0.38, 0.62, 0.82, 1]
+            scan.duration = 4.8
+            scan.repeatCount = .infinity
+            scan.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 5)
+            container.add(scan, forKey: "scan")
         } else {
             // 待机：呼吸 + 偶尔歪头
             let breathe = CABasicAnimation(keyPath: "transform.scale.y")
@@ -685,10 +717,61 @@ final class FloatingPanel: NSPanel {
     }
 }
 
+final class ActivityBadge: NSView {
+    static let height: CGFloat = 24
+    static let gap: CGFloat = 5
+    private let icon = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        layer?.backgroundColor = Pal.cream.cgColor
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1
+        layer?.borderColor = Pal.border.cgColor
+        icon.imageScaling = .scaleProportionallyDown
+        label.font = .systemFont(ofSize: 12, weight: .medium)
+        label.lineBreakMode = .byTruncatingTail
+        label.usesSingleLineMode = true
+        addSubview(icon)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show(_ activity: MuseActivity) -> NSSize {
+        let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        icon.image = NSImage(systemSymbolName: activity.kind.symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        icon.contentTintColor = activity.kind.color
+        label.textColor = activity.kind.color
+        label.stringValue = activity.label
+        let attributes: [NSAttributedString.Key: Any] = [.font: label.font ?? .systemFont(ofSize: 12)]
+        let textWidth = (activity.label as NSString).size(withAttributes: attributes).width
+        let width = min(260, ceil(textWidth) + 46)
+        frame.size = NSSize(width: width, height: Self.height)
+        icon.frame = NSRect(x: 8, y: 5, width: 14, height: 14)
+        label.frame = NSRect(x: 27, y: 3, width: width - 35, height: 18)
+        return frame.size
+    }
+
+    static func placement(under pet: NSRect, size: NSSize, in visible: NSRect) -> (pet: NSPoint, badge: NSPoint) {
+        let edgeMargin: CGFloat = 4
+        let petY = max(pet.minY, visible.minY + edgeMargin + size.height + gap)
+        let badgeX = min(visible.maxX - size.width - edgeMargin,
+                         max(visible.minX + edgeMargin, pet.midX - size.width / 2))
+        return (NSPoint(x: pet.minX, y: petY),
+                NSPoint(x: badgeX, y: petY - size.height - gap))
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = StatusStore()
     private var petPanel: FloatingPanel!
     private var cardPanel: FloatingPanel!
+    private var activityPanel: FloatingPanel!
+    private var activityBadge: ActivityBadge!
     private var dogView: DogView!
     private var card: CardView!
     private var clickMonitors: [Any] = []
@@ -699,6 +782,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         petPanel.hasShadow = false
         petPanel.contentView = dogView
         petPanel.setFrameOrigin(initialOrigin())
+        activityBadge = ActivityBadge(frame: .zero)
+        activityPanel = FloatingPanel(size: NSSize(width: 100, height: ActivityBadge.height))
+        activityPanel.contentView = activityBadge
+        activityPanel.ignoresMouseEvents = true
 
         card = CardView(frame: NSRect(x: 0, y: 0, width: CardView.width, height: 140))
         card.onRefresh = { [weak self] in self?.store.refreshNow() }
@@ -757,11 +844,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func clampPet() {
         let r = petPanel.frame
-        guard !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(r) }) else { return }
-        petPanel.setFrameOrigin(initialOrigin())
+        if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(r) }) {
+            petPanel.setFrameOrigin(initialOrigin())
+        }
+        if activityPanel.parent != nil { positionActivity() }
+        if cardPanel.isVisible { positionCard() }
     }
 
     private func dragEnded() {
+        if activityPanel.parent != nil { positionActivity() }
         UserDefaults.standard.set(NSStringFromPoint(petPanel.frame.origin), forKey: "petOrigin")
         if cardPanel.isVisible { positionCard() }
     }
@@ -769,11 +860,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: 状态
 
     private func statusChanged(_ s: PetStatus) {
-        dogView.apply(s.state)
+        dogView.apply(s.state, activity: s.activity)
+        if let activity = s.activity {
+            activityPanel.setContentSize(activityBadge.show(activity))
+            positionActivity()
+            if activityPanel.parent == nil {
+                petPanel.addChildWindow(activityPanel, ordered: .above)
+                activityPanel.orderFrontRegardless()
+            }
+        } else if activityPanel.parent != nil {
+            petPanel.removeChildWindow(activityPanel)
+            activityPanel.orderOut(nil)
+        }
         if cardPanel.isVisible {
             card.update(s)
             positionCard()
         }
+    }
+
+    private func positionActivity() {
+        let dog = petPanel.frame
+        let visible = (petPanel.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let placement = ActivityBadge.placement(under: dog, size: activityPanel.frame.size, in: visible)
+        if placement.pet != dog.origin { petPanel.setFrameOrigin(placement.pet) }
+        activityPanel.setFrameOrigin(placement.badge)
     }
 
     // MARK: 卡片
@@ -810,7 +920,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             size = card.preferredSize()
         }
         let x = min(max(dog.midX - size.width / 2, vf.minX + 6), vf.maxX - size.width - 6)
-        let y = above ? dog.maxY - 8 : dog.minY - size.height + 8
+        let belowPet = activityPanel.parent == nil ? dog.minY + 8 : activityPanel.frame.minY - ActivityBadge.gap
+        let y = above ? dog.maxY - 8 : belowPet - size.height
         card.tailX = dog.midX - x
         cardPanel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
     }
@@ -819,12 +930,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let refresh = menu.addItem(withTitle: "刷新状态", action: #selector(menuRefresh), keyEquivalent: "")
         refresh.target = self
+        let followMuse = menu.addItem(withTitle: "跟随 Muse 工作状态", action: #selector(toggleMuseStatus), keyEquivalent: "")
+        followMuse.target = self
+        followMuse.state = UserDefaults.standard.bool(forKey: MuseStatus.preference) ? .on : .off
         menu.addItem(.separator())
         let quit = menu.addItem(withTitle: "退出", action: #selector(menuQuit), keyEquivalent: "")
         quit.target = self
         NSMenu.popUpContextMenu(menu, with: event, for: dogView)
     }
     @objc private func menuRefresh() { store.refreshNow() }
+
+    @objc private func toggleMuseStatus() {
+        let defaults = UserDefaults.standard
+        let enabled = !defaults.bool(forKey: MuseStatus.preference)
+        defaults.set(enabled, forKey: MuseStatus.preference)
+        if enabled {
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(options)
+        }
+        store.refreshNow()
+    }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 }
 

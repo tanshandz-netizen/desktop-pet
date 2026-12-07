@@ -11,8 +11,8 @@ rm -rf "$APP"
 mkdir -p "$BUILD" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -swift-version 5 -parse-as-library \
   -target "$(uname -m)-apple-macos13.0" \
-  -framework AppKit -framework ServiceManagement \
-  -o "$BUILD/SamoyedPet" "$DIR/main.swift"
+  -framework AppKit -framework ApplicationServices -framework ServiceManagement \
+  -o "$BUILD/SamoyedPet" "$DIR/main.swift" "$DIR/MuseStatus.swift"
 
 cp "$BUILD/SamoyedPet" "$APP/Contents/MacOS/SamoyedPet"
 cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
