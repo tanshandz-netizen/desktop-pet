@@ -66,6 +66,13 @@ struct MuseActivity: Equatable {
     }
 }
 
+struct MuseTasks: Equatable {
+    var chatLabel: String?
+    var isActivityVisible = false
+    var titles: [String] = []
+    var unnamedCount = 0
+}
+
 /// Reads the status beside the Muse avatar in the Mac app's accessibility tree.
 struct MuseStatus {
     static let preference = "followMuseStatus"
@@ -77,7 +84,7 @@ struct MuseStatus {
     private var lastStatus: PetStatus?
     private var lastAvailability: String?
 
-    mutating func poll() -> PetStatus? {
+    mutating func poll(includeTasks: Bool = false) -> PetStatus? {
         guard UserDefaults.standard.bool(forKey: Self.preference) else {
             return unavailable("disabled")
         }
@@ -85,11 +92,16 @@ struct MuseStatus {
         guard let muse = NSRunningApplication.runningApplications(withBundleIdentifier: "com.meta.endo").first else {
             return unavailable("Muse closed")
         }
-        guard let detail = Self.sidebarStatus(in: muse.processIdentifier),
-              let status = status(for: detail) else {
-            return unavailable("sidebar status unavailable")
+        let app = AXUIElementCreateApplication(muse.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.25)
+        let windows: [AXUIElement] = Self.attribute(app, kAXWindowsAttribute) ?? []
+        for window in windows {
+            guard let detail = Self.sidebarStatus(in: window),
+                  var status = status(for: detail) else { continue }
+            if includeTasks { status.museTasks = Self.tasks(in: window) }
+            return status
         }
-        return status
+        return unavailable("sidebar status unavailable")
     }
 
     mutating func status(for detail: String, at time: Date = Date()) -> PetStatus? {
@@ -122,16 +134,6 @@ struct MuseStatus {
         guard availability != lastAvailability else { return }
         lastAvailability = availability
         Self.logger.notice("Follow Muse: \(availability, privacy: .public)")
-    }
-
-    private static func sidebarStatus(in pid: pid_t) -> String? {
-        let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
-        let windows: [AXUIElement] = attribute(app, kAXWindowsAttribute) ?? []
-        for window in windows {
-            if let status = sidebarStatus(in: window) { return status }
-        }
-        return nil
     }
 
     private static func sidebarStatus(in window: AXUIElement) -> String? {
@@ -181,6 +183,107 @@ struct MuseStatus {
         }
         guard !statusParts.isEmpty else { return nil }
         return statusParts.joined(separator: statusParts.contains { $0.range(of: #"\p{Han}"#, options: .regularExpression) != nil } ? "" : " ")
+    }
+
+    private static func tasks(in window: AXUIElement) -> MuseTasks {
+        var tasks = MuseTasks()
+        var remaining = [(window, false)]
+        var navigationChat: String?
+        var isSideChat = false
+        var hasChatComposer = false
+        let deadline = ProcessInfo.processInfo.systemUptime + 0.45
+
+        for _ in 0..<450 {
+            guard ProcessInfo.processInfo.systemUptime < deadline,
+                  let (element, parentInChatNavigation) = remaining.popLast() else { break }
+            let role: String = attribute(element, kAXRoleAttribute) ?? ""
+            let title: String = attribute(element, kAXTitleAttribute) ?? ""
+            let description: String = attribute(element, kAXDescriptionAttribute) ?? ""
+            if messageRegions.contains(title) || messageRegions.contains(description) { continue }
+            let inChatNavigation = parentInChatNavigation || [title, description].contains("旁聊") ||
+                [title, description].contains("Side chats")
+
+            if role == kAXCheckBoxRole, ["动态", "Activity"].contains(title) {
+                let selected: NSNumber? = attribute(element, kAXValueAttribute)
+                tasks.isActivityVisible = selected?.boolValue == true
+            } else if role == kAXButtonRole {
+                if ["返回主要聊天", "Back to main chat"].contains(title) {
+                    isSideChat = true
+                } else if let sideTitle = sideChatTitle(from: title) {
+                    tasks.chatLabel = "旁聊 · " + sideTitle
+                } else if isMainChatComposer(title) {
+                    hasChatComposer = true
+                } else if tasks.isActivityVisible, ["停止任务", "Stop task"].contains(title),
+                          attribute(element, kAXEnabledAttribute) as Bool? != false {
+                    if let task = activeTaskTitle(before: element) { tasks.titles.append(task) }
+                    else { tasks.unnamedCount += 1 }
+                } else if inChatNavigation, let classes: [String] = attribute(element, "AXDOMClassList"),
+                          classes.contains("group/nav-row"), classes.contains("bg-fill-secondary-elevated/50"),
+                          !title.isEmpty {
+                    navigationChat = ["主聊天", "Main chat"].contains(title) ? "主聊" : "旁聊 · " + title
+                }
+            }
+            let children: [AXUIElement] = attribute(element, kAXChildrenAttribute) ?? []
+            remaining.append(contentsOf: children.reversed().map { ($0, inChatNavigation) })
+        }
+
+        if tasks.chatLabel == nil {
+            if let navigationChat { tasks.chatLabel = navigationChat }
+            else if isSideChat { tasks.chatLabel = "旁聊" }
+            else if hasChatComposer { tasks.chatLabel = "主聊" }
+        }
+        return tasks
+    }
+
+    static func sideChatTitle(from title: String) -> String? {
+        let prefixes = ["Message in ", "Encrypted message in "]
+        let indicators = [" 附加文件", " Attach files", " Attach file"]
+        for prefix in prefixes where title.hasPrefix(prefix) {
+            let suffix = title.dropFirst(prefix.count)
+            if let separator = indicators.compactMap({ suffix.range(of: $0) }).first {
+                let name = suffix[..<separator.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !name.isEmpty { return name }
+            }
+        }
+        return nil
+    }
+
+    private static func isMainChatComposer(_ title: String) -> Bool {
+        ["消息 附加文件", "加密消息 附加文件", "Message 附加文件", "Encrypted message 附加文件",
+         "Message Attach file", "Encrypted message Attach file"]
+            .contains(where: title.hasPrefix)
+    }
+
+    private static func activeTaskTitle(before stop: AXUIElement) -> String? {
+        guard let controls: AXUIElement = attribute(stop, kAXParentAttribute),
+              let container: AXUIElement = attribute(controls, kAXParentAttribute),
+              let siblings: [AXUIElement] = attribute(container, kAXChildrenAttribute),
+              let index = siblings.firstIndex(where: { CFEqual($0, controls) }), index > 0 else { return nil }
+        let row = siblings[index - 1]
+        guard attribute(row, kAXRoleAttribute) as String? == kAXButtonRole else { return nil }
+        if let range = parameterizedAttribute(row, "AXTextMarkerRangeForUIElement", row),
+           let lines = parameterizedAttribute(row, "AXStringForTextMarkerRange", range) as? String,
+           let title = taskTitle(from: lines) {
+            return title
+        }
+        return nil
+    }
+
+    static func taskTitle(from lines: String) -> String? {
+        for line in lines.components(separatedBy: .newlines) {
+            let title = line.replacingOccurrences(of: "\u{FFFC}", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !title.isEmpty { return title }
+        }
+        return nil
+    }
+
+    private static func parameterizedAttribute(_ element: AXUIElement, _ key: String, _ parameter: CFTypeRef) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(element, key as CFString, parameter, &value) == .success else {
+            return nil
+        }
+        return value
     }
 
     private static func attribute<T>(_ element: AXUIElement, _ key: String) -> T? {

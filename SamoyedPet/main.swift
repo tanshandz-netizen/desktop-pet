@@ -67,6 +67,7 @@ struct PetStatus: Equatable {
     var lastActivity: Date?
     var isSample: Bool
     var activity: MuseActivity? = nil
+    var museTasks: MuseTasks? = nil
 
     static let empty = PetStatus(task: "暂无任务", state: .idle,
                                  detail: "还没有收到 Muse 的状态文件", lastActivity: nil, isSample: true)
@@ -112,6 +113,7 @@ final class StatusStore {
     private let queue = DispatchQueue(label: "samoyedpet.status", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var museStatus = MuseStatus()
+    private var tracksTasks = false
 
     func start() {
         let t = DispatchSource.makeTimerSource(queue: queue)
@@ -135,8 +137,16 @@ final class StatusStore {
                        leeway: .milliseconds(followsMuse ? 100 : 300))
     }
 
+    func trackTasks(_ enabled: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            tracksTasks = enabled
+            if enabled { poll() }
+        }
+    }
+
     private func poll() {
-        let s = museStatus.poll() ?? StatusLoader.load()
+        let s = museStatus.poll(includeTasks: tracksTasks) ?? StatusLoader.load()
         DispatchQueue.main.async { [weak self] in
             guard let self = self, s != self.current else { return }
             self.current = s
@@ -528,6 +538,89 @@ final class PillButton: NSButton {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+final class MuseTaskSection: NSStackView {
+    private let conversation = NSTextField(wrappingLabelWithString: "")
+    private let heading = NSTextField(wrappingLabelWithString: "")
+    private let list = NSTextView()
+    private let scroll = NSScrollView()
+    private var scrollHeight: NSLayoutConstraint!
+    private var current: MuseTasks?
+
+    init(width: CGFloat) {
+        super.init(frame: .zero)
+        orientation = .vertical
+        alignment = .leading
+        spacing = 5
+        isHidden = true
+
+        conversation.font = .systemFont(ofSize: 11)
+        conversation.textColor = Pal.softBrown
+        conversation.maximumNumberOfLines = 2
+        heading.font = .systemFont(ofSize: 11, weight: .semibold)
+        heading.textColor = Pal.brown
+
+        list.font = .systemFont(ofSize: 12)
+        list.textColor = Pal.brown
+        list.isEditable = false
+        list.drawsBackground = false
+        list.isVerticallyResizable = true
+        list.autoresizingMask = [.width]
+        list.textContainerInset = .zero
+        list.textContainer?.lineFragmentPadding = 0
+        list.textContainer?.widthTracksTextView = true
+        list.frame = NSRect(x: 0, y: 0, width: width - 8, height: 0)
+        scroll.drawsBackground = false
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.documentView = list
+        scroll.isHidden = true
+        for view in [conversation, heading, scroll] {
+            addArrangedSubview(view)
+            view.translatesAutoresizingMaskIntoConstraints = false
+            view.widthAnchor.constraint(equalToConstant: width).isActive = true
+        }
+        conversation.preferredMaxLayoutWidth = width
+        heading.preferredMaxLayoutWidth = width
+        scrollHeight = scroll.heightAnchor.constraint(equalToConstant: 0)
+        scrollHeight.isActive = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ tasks: MuseTasks?) {
+        guard current != tasks else { return }
+        current = tasks
+        isHidden = tasks == nil
+        guard let tasks else { return }
+        conversation.stringValue = tasks.chatLabel.map { "当前会话　" + $0 } ?? ""
+        conversation.isHidden = tasks.chatLabel == nil
+
+        let count = tasks.titles.count + tasks.unnamedCount
+        if !tasks.isActivityVisible {
+            heading.stringValue = "打开 Muse 的「动态」查看运行中的任务"
+        } else if count == 0 {
+            heading.stringValue = "未读到运行中的任务"
+        } else {
+            heading.stringValue = "运行中的任务（\(count)）"
+        }
+
+        var rows = tasks.titles.map { "•  " + $0 }
+        if tasks.unnamedCount > 0 { rows.append("另有 \(tasks.unnamedCount) 项名称未显示") }
+        let contents = rows.joined(separator: "\n")
+        scroll.isHidden = contents.isEmpty
+        guard !contents.isEmpty else { return }
+
+        if list.string != contents { list.string = contents }
+        if let container = list.textContainer, let layout = list.layoutManager {
+            layout.ensureLayout(for: container)
+            let height = ceil(layout.usedRect(for: container).height) + 2
+            list.setFrameSize(NSSize(width: list.frame.width, height: height))
+            scroll.hasVerticalScroller = height > 130
+            scrollHeight.constant = min(130, height)
+        }
+    }
+}
+
 final class CardView: NSView {
     static let width: CGFloat = 228
     private let pad: CGFloat = 14
@@ -541,6 +634,7 @@ final class CardView: NSView {
     private let stateLabel = NSTextField(labelWithString: "")
     private let timeLabel = NSTextField(labelWithString: "")
     private let detail = NSTextField(wrappingLabelWithString: "")
+    private let tasks = MuseTaskSection(width: CardView.width - 28)
     private let loginBox = NSButton(checkboxWithTitle: "开机启动", target: nil, action: nil)
     private let stack = NSStackView()
     private var topC: NSLayoutConstraint!
@@ -606,12 +700,12 @@ final class CardView: NSView {
         stack.alignment = .leading
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for v in [title, stateRow, detail, buttons] { stack.addArrangedSubview(v) }
+        for v in [title, stateRow, detail, tasks, buttons] { stack.addArrangedSubview(v) }
         stack.setCustomSpacing(10, after: detail)
         addSubview(stack)
 
         let inner = CardView.width - pad * 2
-        for v in [title, stateRow, detail, buttons] {
+        for v in [title, stateRow, detail, tasks, buttons] {
             v.translatesAutoresizingMaskIntoConstraints = false
             v.widthAnchor.constraint(equalToConstant: inner).isActive = true
         }
@@ -636,6 +730,7 @@ final class CardView: NSView {
         set(stateLabel, s.state.label)
         dot.layer?.backgroundColor = s.state.color.cgColor
         set(detail, s.detail.isEmpty ? "（没有更多细节）" : s.detail)
+        tasks.update(s.museTasks)
         var t = CardView.relative(s.lastActivity)
         if s.state == .running, let d = s.lastActivity, Date().timeIntervalSince(d) > 30 * 60 { t += " · 可能已过期" }
         set(timeLabel, t)
@@ -891,6 +986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func toggleCard() { cardPanel.isVisible ? hideCard() : showCard() }
 
     private func showCard() {
+        store.trackTasks(true)
         card.update(store.current)
         positionCard()
         cardPanel.alphaValue = 0
@@ -904,6 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func hideCard() {
         guard cardPanel.isVisible else { return }
+        store.trackTasks(false)
         petPanel.removeChildWindow(cardPanel)
         cardPanel.orderOut(nil)
     }
