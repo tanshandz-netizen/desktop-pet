@@ -210,7 +210,36 @@ final class DogView: NSView {
     private let W = DogView.size.width
     private let H = DogView.size.height
 
-    enum Mode { case working, watching, resting }
+    private enum Mode: Equatable {
+        case typing, monitor, reading, writing, search, thinking, waiting, celebration, resting
+
+        var scene: DogActionProps.Scene? {
+            switch self {
+            case .typing, .resting: return nil
+            case .monitor: return .monitor
+            case .reading: return .reading
+            case .writing: return .writing
+            case .search: return .search
+            case .thinking: return .thinking
+            case .waiting: return .waiting
+            case .celebration: return .celebration
+            }
+        }
+
+        static func active(_ state: PetState, _ activity: MuseActivity?) -> Mode {
+            if state == .done || activity?.kind == .updated { return .celebration }
+            if state == .waiting { return .waiting }
+            guard state == .running else { return .resting }
+            switch activity?.kind {
+            case .screen: return .monitor
+            case .read: return .reading
+            case .write: return .writing
+            case .search: return .search
+            case .thinking: return .thinking
+            default: return .typing
+            }
+        }
+    }
 
     private let dog: CGImage?
     private let ground = CALayer()
@@ -223,9 +252,11 @@ final class DogView: NSView {
     private let pawL = CALayer()
     private let pawR = CALayer()
     private let badge = CALayer()
+    private var props: DogActionProps?
 
     private var mode: Mode?
     private var state: PetState?
+    private var lastActivity: MuseActivity?
 
     var onClick: (() -> Void)?
     var onDragEnd: (() -> Void)?
@@ -299,6 +330,7 @@ final class DogView: NSView {
         laptop.addSublayer(lid)
         laptop.frame = CGRect(x: 0, y: 0, width: W, height: H)
         root.addSublayer(laptop)
+        props = DogActionProps(in: root)
 
         // 爪子：从原图里把真爪子裁出来
         if let dog = dog {
@@ -331,68 +363,71 @@ final class DogView: NSView {
         root.addSublayer(badge)
     }
 
-    /// 按模式摆放狗（待机：整只狗；工作：只露出头和胸，坐在笔记本后面）。
     private func layoutDog(_ mode: Mode) {
-        let s: CGFloat = (mode == .resting) ? 0.118 : 0.150
-        let size = 512 * s
-        let origin: CGPoint
-        if mode != .resting {
-            origin = CGPoint(x: W / 2 - 257 * s, y: (H - 3) - 492 * s)
-        } else {
-            origin = CGPoint(x: W / 2 - 257 * s, y: 4 - 17 * s)
+        let scale: CGFloat
+        let center: CGFloat
+        let baseline: CGFloat
+        switch mode {
+        case .typing: (scale, center, baseline) = (0.15, 38, -5)
+        case .reading, .writing: (scale, center, baseline) = (0.136, 37, 0.8)
+        case .monitor: (scale, center, baseline) = (0.119, 22, 3)
+        case .search: (scale, center, baseline) = (0.125, 27, 3)
+        case .thinking: (scale, center, baseline) = (0.125, 30, 3)
+        case .waiting: (scale, center, baseline) = (0.112, 27, 2)
+        case .celebration: (scale, center, baseline) = (0.116, 34, 2)
+        case .resting: (scale, center, baseline) = (0.118, 38, 2)
         }
-        dogLayer.frame = CGRect(origin: origin, size: CGSize(width: size, height: size))
+        let origin = CGPoint(x: center - 257 * scale, y: baseline)
+        dogLayer.frame = CGRect(origin: origin, size: CGSize(width: 512 * scale, height: 512 * scale))
 
-        func place(_ lid: EyelidLayer, _ p: CGPoint) {
-            lid.bounds = CGRect(x: 0, y: 0, width: 52 * s, height: 46 * s)
-            lid.position = CGPoint(x: origin.x + p.x * s, y: origin.y + (512 - p.y) * s)
+        for (lid, point) in [(lidL, eyeL), (lidR, eyeR)] {
+            lid.bounds = CGRect(x: 0, y: 0, width: 52 * scale, height: 46 * scale)
+            lid.position = CGPoint(x: origin.x + point.x * scale, y: origin.y + (512 - point.y) * scale)
         }
-        place(lidL, eyeL)
-        place(lidR, eyeR)
 
-        ground.frame = CGRect(x: W / 2 - 19, y: 0.5, width: 38, height: 5)
-        ground.isHidden = (mode != .resting)
-        laptop.isHidden = (mode == .resting)
-        pawL.isHidden = (mode != .working)
-        pawR.isHidden = (mode != .working)
+        ground.frame = CGRect(x: center - 19, y: 0.5, width: 38, height: 5)
+        ground.isHidden = mode == .typing
+        laptop.isHidden = mode != .typing
+        pawL.isHidden = mode != .typing && mode != .writing && mode != .reading
+        pawR.isHidden = pawL.isHidden
+        pawL.position = CGPoint(x: 27, y: mode == .typing ? 25 : 21)
+        pawR.position = CGPoint(x: 49.5, y: mode == .typing ? 25 : 22)
     }
 
-    // MARK: 状态 → 外观 / 动画
-
     func apply(_ newState: PetState, activity: MuseActivity? = nil) {
-        let newMode: Mode
-        if newState != .running {
-            newMode = .resting
-        } else {
-            switch activity?.kind {
-            case .screen, .read, .updated: newMode = .watching
-            default: newMode = .working
-            }
-        }
+        let newMode = Mode.active(newState, activity)
         let modeChanged = newMode != mode
-        let stateChanged = newState != state
-        let previous = state
+        let celebrate = mode != nil && newMode == .celebration && (modeChanged || lastActivity != activity)
+        let refreshBadge = newState != state || activity?.kind != lastActivity?.kind
         mode = newMode
         state = newState
+        lastActivity = activity
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        if modeChanged { layoutDog(newMode) }
-        badge.backgroundColor = (activity?.kind.color ?? newState.color).cgColor
-        screenGlow.backgroundColor = (activity?.kind.color ?? .white).cgColor
-        badge.removeAnimation(forKey: "pulse")
-        if newState == .running {
-            let a = CABasicAnimation(keyPath: "transform.scale")
-            a.fromValue = 1.0; a.toValue = 1.22
-            a.duration = 0.8; a.autoreverses = true; a.repeatCount = .infinity
-            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            badge.add(a, forKey: "pulse")
+        if modeChanged {
+            layoutDog(newMode)
+            restartAnimations(newMode)
+        }
+        if refreshBadge {
+            badge.backgroundColor = (activity?.kind.color ?? newState.color).cgColor
+            badge.removeAnimation(forKey: "pulse")
+            if newState == .running {
+                let pulse = CABasicAnimation(keyPath: "transform.scale")
+                pulse.fromValue = 1.0
+                pulse.toValue = 1.22
+                pulse.duration = 0.8
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                badge.add(pulse, forKey: "pulse")
+            }
+        }
+        if celebrate {
+            hop()
+            props?.cheer()
         }
         CATransaction.commit()
-
-        if modeChanged || stateChanged { restartAnimations(newMode, newState) }
-        if newState == .done, previous != nil, previous != .done { hop() }
-        toolTip = nil
     }
 
     private func blink(_ layer: CALayer, period: CFTimeInterval, offset: CFTimeInterval) {
@@ -405,69 +440,75 @@ final class DogView: NSView {
         layer.add(a, forKey: "blink")
     }
 
-    private func restartAnimations(_ mode: Mode, _ state: PetState) {
-        for l in [container, lidL, lidR, pawL, pawR, screenGlow, ground] { l.removeAllAnimations() }
+    private func restartAnimations(_ mode: Mode) {
+        for layer in [container, lidL, lidR, pawL, pawR, screenGlow] { layer.removeAllAnimations() }
         blink(lidL, period: 4.6, offset: 0)
         blink(lidR, period: 4.6, offset: 0)
+        props?.show(mode.scene)
 
-        if mode == .working {
-            // 点头敲键盘的节奏
-            let bob = CABasicAnimation(keyPath: "transform.translation.y")
-            bob.fromValue = 0; bob.toValue = -1.0
-            bob.duration = 0.30; bob.autoreverses = true; bob.repeatCount = .infinity
-            bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            container.add(bob, forKey: "bob")
-
-            let look = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-            look.values = [0, 0.03, 0.03, -0.03, -0.03, 0]
-            look.keyTimes = [0, 0.2, 0.45, 0.6, 0.85, 1]
-            look.duration = 5; look.repeatCount = .infinity
-            container.add(look, forKey: "look")
-
-            for (paw, delay) in [(pawL, 0.0), (pawR, 0.15)] {
-                let tap = CABasicAnimation(keyPath: "transform.translation.y")
-                tap.fromValue = 0; tap.toValue = 3.2
-                tap.duration = 0.15; tap.autoreverses = true; tap.repeatCount = .infinity
-                tap.timeOffset = delay
-                tap.timingFunction = CAMediaTimingFunction(name: .easeOut)
-                paw.add(tap, forKey: "tap")
-            }
-            let glow = CABasicAnimation(keyPath: "opacity")
-            glow.fromValue = 1; glow.toValue = 0.45
-            glow.duration = 0.9; glow.autoreverses = true; glow.repeatCount = .infinity
-            screenGlow.add(glow, forKey: "glow")
-        } else if mode == .watching {
-            let scan = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-            scan.values = [0, -0.05, -0.05, 0.05, 0.05, 0]
-            scan.keyTimes = [0, 0.18, 0.38, 0.62, 0.82, 1]
-            scan.duration = 4.8
-            scan.repeatCount = .infinity
-            scan.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 5)
-            container.add(scan, forKey: "scan")
-        } else {
-            // 待机：呼吸 + 偶尔歪头
-            let breathe = CABasicAnimation(keyPath: "transform.scale.y")
-            breathe.fromValue = 1.0; breathe.toValue = 1.035
-            breathe.duration = state == .waiting ? 1.1 : 1.7
-            breathe.autoreverses = true; breathe.repeatCount = .infinity
-            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            container.add(breathe, forKey: "breathe")
-
-            let amp: CGFloat = state == .waiting ? 0.10 : 0.06
-            let tilt = CAKeyframeAnimation(keyPath: "transform.rotation.z")
-            tilt.values = [0, 0, amp, amp, 0, 0, -amp, -amp, 0, 0]
-            tilt.keyTimes = [0, 0.10, 0.18, 0.34, 0.42, 0.58, 0.66, 0.82, 0.90, 1]
-            tilt.duration = state == .waiting ? 5 : 9
-            tilt.repeatCount = .infinity
-            tilt.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 9)
-            container.add(tilt, forKey: "tilt")
-
-            let sway = CAKeyframeAnimation(keyPath: "transform.translation.x")
-            sway.values = [0, 0.8, 0, -0.8, 0]
-            sway.duration = 3.2; sway.repeatCount = .infinity
-            sway.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 4)
-            container.add(sway, forKey: "sway")
+        switch mode {
+        case .typing:
+            animateTyping()
+        case .monitor:
+            loop("transform.rotation.z", on: container, values: [0, -0.045, 0.07, 0.07, 0],
+                 duration: 3.6, name: "followScreen")
+        case .reading:
+            loop("transform.rotation.z", on: container, values: [0, -0.05, 0.04, -0.035, 0],
+                 duration: 3.7, name: "readAcross")
+            loop("transform.translation.y", on: pawR, values: [0, 0, 0, 3.5, 0],
+                 duration: 3.7, name: "turnPage")
+        case .writing:
+            loop("transform.translation.x", on: pawR, values: [-14, -8, -2, 4, 9, 14, 15],
+                 duration: 2.1, name: "write")
+            loop("transform.rotation.z", on: container, values: [0.02, 0.045, 0.02],
+                 duration: 2.1, name: "leanOverNotes")
+        case .search:
+            loop("transform.translation.x", on: container, values: [0, 1.5, 2, 0.5, 0],
+                 duration: 3.4, name: "inspect")
+            loop("transform.rotation.z", on: container, values: [0, 0.07, 0.035, 0],
+                 duration: 3.4, name: "peek")
+        case .thinking:
+            loop("transform.rotation.z", on: container, values: [0, -0.09, -0.09, 0.03, 0],
+                 duration: 4, name: "ponder")
+        case .waiting:
+            loop("transform.rotation.z", on: container, values: [0, -0.06, -0.06, 0],
+                 duration: 4.2, name: "wait")
+        case .celebration:
+            break
+        case .resting:
+            loop("transform.scale.y", on: container, values: [1, 1.03, 1, 0.96, 1.065, 1, 1.02, 1],
+                 duration: 9.2, name: "stretch")
+            loop("transform.rotation.z", on: container, values: [0, 0.06, 0, 0, -0.045, 0],
+                 duration: 9.2, name: "tilt")
         }
+    }
+
+    private func animateTyping() {
+        loop("transform.translation.y", on: container, values: [0, -0.9, 0],
+             duration: 0.6, name: "bob")
+        for (paw, phase) in [(pawL, 0.0), (pawR, 0.15)] {
+            let tap = CABasicAnimation(keyPath: "transform.translation.y")
+            tap.fromValue = 0
+            tap.toValue = 3.2
+            tap.duration = 0.15
+            tap.autoreverses = true
+            tap.repeatCount = .infinity
+            tap.timeOffset = phase
+            tap.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            paw.add(tap, forKey: "tap")
+        }
+        loop("opacity", on: screenGlow, values: [1, 0.5, 1],
+             duration: 1.8, name: "glow")
+    }
+
+    private func loop(_ keyPath: String, on layer: CALayer, values: [Double],
+                      duration: CFTimeInterval, name: String) {
+        let motion = CAKeyframeAnimation(keyPath: keyPath)
+        motion.values = values
+        motion.duration = duration
+        motion.repeatCount = .infinity
+        motion.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: values.count - 1)
+        layer.add(motion, forKey: name)
     }
 
     /// 任务完成时开心地蹦两下

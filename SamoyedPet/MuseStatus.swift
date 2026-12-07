@@ -4,7 +4,7 @@ import OSLog
 
 struct MuseActivity: Equatable {
     enum Kind: Equatable {
-        case working, screen, read, write, updated, waiting
+        case working, screen, read, write, search, thinking, updated, waiting
 
         var symbol: String {
             switch self {
@@ -12,6 +12,8 @@ struct MuseActivity: Equatable {
             case .screen: return "viewfinder"
             case .read: return "doc.text.magnifyingglass"
             case .write: return "square.and.pencil"
+            case .search: return "magnifyingglass"
+            case .thinking: return "ellipsis.bubble"
             case .updated: return "checkmark.circle.fill"
             case .waiting: return "pause.circle"
             }
@@ -23,6 +25,8 @@ struct MuseActivity: Equatable {
             case .screen: return NSColor(hex: 0x2D6094)
             case .read: return NSColor(hex: 0x61538F)
             case .write: return NSColor(hex: 0xA15C24)
+            case .search: return NSColor(hex: 0x286B65)
+            case .thinking: return NSColor(hex: 0x4D648A)
             case .updated: return NSColor(hex: 0x346D55)
             case .waiting: return Pal.brown
             }
@@ -55,8 +59,13 @@ struct MuseActivity: Equatable {
             (state, kind) = (.running, .updated)
         } else if includes(["写入", "写文件", "更新文件", "编辑文件", "保存文件", "write file", "writing", "editing file"]) {
             (state, kind) = (.running, .write)
-        } else if includes(["屏幕", "截图", "已点击", "控制电脑", "操作电脑", "screen", "clicked", "computer control"]) {
+        } else if includes(["屏幕", "截图", "浏览器视图", "查看窗口", "已点击", "控制电脑", "操作电脑",
+                            "screen", "window preview", "clicked", "computer control"]) {
             (state, kind) = (.running, .screen)
+        } else if includes(["搜索", "检索", "查找", "查资料", "search", "look up", "lookup"]) {
+            (state, kind) = (.running, .search)
+        } else if includes(["思考", "推理", "分析", "thinking", "reasoning", "analyzing"]) {
+            (state, kind) = (.running, .thinking)
         } else if includes(["文件", "read file", "reading", "opened file"]) {
             (state, kind) = (.running, .read)
         } else {
@@ -73,7 +82,12 @@ struct MuseTasks: Equatable {
     var unnamedCount = 0
 }
 
-/// Reads the status beside the Muse avatar in the Mac app's accessibility tree.
+struct MuseComputerPreview {
+    static let label = "查看电脑屏幕"
+    var action: String?
+}
+
+/// Reads the avatar status and floating computer preview from Muse's accessibility tree.
 struct MuseStatus {
     static let preference = "followMuseStatus"
     private static let avatars: Set<String> = ["Muse虚拟形象", "Muse avatar"]
@@ -95,17 +109,28 @@ struct MuseStatus {
         let app = AXUIElementCreateApplication(muse.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.25)
         let windows: [AXUIElement] = Self.attribute(app, kAXWindowsAttribute) ?? []
+        let preview = windows.lazy.compactMap(Self.computerPreview).first
         for window in windows {
             guard let detail = Self.sidebarStatus(in: window),
-                  var status = status(for: detail) else { continue }
+                  var status = status(for: detail, preview: preview) else { continue }
             if includeTasks { status.museTasks = Self.tasks(in: window) }
             return status
         }
+        if let preview { return status(for: nil, preview: preview) }
         return unavailable("sidebar status unavailable")
     }
 
-    mutating func status(for detail: String, at time: Date = Date()) -> PetStatus? {
-        guard let result = MuseActivity.parse(detail) else { return nil }
+    mutating func status(for sidebar: String?, preview: MuseComputerPreview? = nil, at time: Date = Date()) -> PetStatus? {
+        let detail: String
+        let result: (state: PetState, activity: MuseActivity?)
+        if let preview {
+            detail = preview.action ?? MuseComputerPreview.label
+            result = (.running, MuseActivity(label: MuseComputerPreview.label, kind: .screen))
+        } else {
+            guard let sidebar, let parsed = MuseActivity.parse(sidebar) else { return nil }
+            detail = sidebar
+            result = parsed
+        }
         reportAvailability(result.state.rawValue)
 
         var activity = result.activity
@@ -134,6 +159,25 @@ struct MuseStatus {
         guard availability != lastAvailability else { return }
         lastAvailability = availability
         Self.logger.notice("Follow Muse: \(availability, privacy: .public)")
+    }
+
+    private static func computerPreview(in window: AXUIElement) -> MuseComputerPreview? {
+        guard attribute(window, kAXIdentifierAttribute) as String? == "cc-pip-panel",
+              attribute(window, kAXMinimizedAttribute) as Bool? != true else { return nil }
+
+        var remaining = [window]
+        for _ in 0..<24 {
+            guard let element = remaining.popLast() else { break }
+            if attribute(element, kAXIdentifierAttribute) as String? == "cc-pip-action-label",
+               let value: String = attribute(element, kAXValueAttribute) {
+                let action = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                if ["已停止", "停止", "stopped"].contains(action.lowercased()) { return nil }
+                return MuseComputerPreview(action: action.isEmpty ? nil : action)
+            }
+            let children: [AXUIElement] = attribute(element, kAXChildrenAttribute) ?? []
+            remaining.append(contentsOf: children.reversed())
+        }
+        return MuseComputerPreview()
     }
 
     private static func sidebarStatus(in window: AXUIElement) -> String? {
