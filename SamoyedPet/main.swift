@@ -1,0 +1,879 @@
+// SamoyedPet v2 — Muse 的桌面宠物（纯 AppKit + Core Animation，从头重写）
+//
+// 设计原则（吸取前五轮的教训）：
+//  * 不用 SwiftUI、不用 GIF：狗就是 Resources/samoyed.png 那只原图，
+//    所有动作（呼吸、歪头、眨眼、敲键盘）都是对这张图做 Core Animation 变换，
+//    所以待机/工作永远是“同一只狗”，而且动画跑在 GPU 上，拖动时不会重载、不会闪。
+//  * 拖动 = 自己处理 mouseDown/Dragged/Up（用 NSEvent.mouseLocation 算位移），
+//    位移 < 5px 才算点击，不会再出现“拖动误触开卡”或“点击没反应”。
+//  * 小狗窗口和详情卡是两个独立小窗口（卡片是小狗的子窗口，自动跟着走），
+//    没有一大块透明区域挡住下面的点击。
+//  * status.json 每 2 秒在后台线程读一次，内容变了才通知界面。
+
+import AppKit
+import ServiceManagement
+
+// MARK: - 配色
+
+extension NSColor {
+    convenience init(hex: UInt32, alpha: CGFloat = 1) {
+        self.init(srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
+                  green: CGFloat((hex >> 8) & 0xFF) / 255,
+                  blue: CGFloat(hex & 0xFF) / 255, alpha: alpha)
+    }
+}
+
+enum Pal {
+    static let cream = NSColor(hex: 0xFFFDF5)
+    static let border = NSColor(hex: 0xF1E4C8)
+    static let caramel = NSColor(hex: 0xC8873A)     // 标题
+    static let brown = NSColor(hex: 0x6B4A2F)       // 正文
+    static let softBrown = NSColor(hex: 0xA68A6D)   // 次要文字
+    static let chip = NSColor(hex: 0xF8ECD2)
+    static let green = NSColor(hex: 0x4CC26B)
+    static let amber = NSColor(hex: 0xF2A93B)
+    static let done = NSColor(hex: 0x6FBF9A)
+    static let idle = NSColor(hex: 0xC9B8A3)
+}
+
+// MARK: - 状态模型
+
+enum PetState: String {
+    case running, waiting, done, idle
+
+    var label: String {
+        switch self {
+        case .running: return "工作中"
+        case .waiting: return "等待中"
+        case .done: return "已完成"
+        case .idle: return "待机"
+        }
+    }
+    var color: NSColor {
+        switch self {
+        case .running: return Pal.green
+        case .waiting: return Pal.amber
+        case .done: return Pal.done
+        case .idle: return Pal.idle
+        }
+    }
+}
+
+struct PetStatus: Equatable {
+    var task: String
+    var state: PetState
+    var detail: String
+    var lastActivity: Date?
+    var isSample: Bool
+
+    static let empty = PetStatus(task: "暂无任务", state: .idle,
+                                 detail: "还没有收到 Muse 的状态文件", lastActivity: nil, isSample: true)
+}
+
+enum StatusLoader {
+    static var liveURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("SamoyedPet/status.json")
+    }
+
+    static func parseDate(_ s: String) -> Date? {
+        let f = ISO8601DateFormatter()
+        if let d = f.date(from: s) { return d }
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f.date(from: s)
+    }
+
+    static func decode(_ data: Data, sample: Bool) -> PetStatus? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let state = PetState(rawValue: (obj["status"] as? String ?? "idle").lowercased()) ?? .idle
+        let task = (obj["current_task"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "暂无任务"
+        let detail = obj["detail"] as? String ?? ""
+        let date = (obj["last_activity"] as? String).flatMap(parseDate)
+        return PetStatus(task: task, state: state, detail: detail, lastActivity: date, isSample: sample)
+    }
+
+    static func load() -> PetStatus {
+        if let data = try? Data(contentsOf: liveURL), let s = decode(data, sample: false) { return s }
+        if let url = Bundle.main.url(forResource: "status", withExtension: "json"),
+           let data = try? Data(contentsOf: url), var s = decode(data, sample: true) {
+            s.detail = "示例数据（未接通）· " + s.detail
+            return s
+        }
+        return .empty
+    }
+}
+
+/// 后台每 2 秒读一次；内容没变就不通知界面。
+final class StatusStore {
+    private(set) var current = PetStatus.empty
+    var onChange: ((PetStatus) -> Void)?
+    private let queue = DispatchQueue(label: "samoyedpet.status", qos: .utility)
+    private var timer: DispatchSourceTimer?
+
+    func start() {
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now(), repeating: 2.0, leeway: .milliseconds(300))
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.resume()
+        timer = t
+    }
+
+    func refreshNow() { queue.async { [weak self] in self?.poll() } }
+
+    private func poll() {
+        let s = StatusLoader.load()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, s != self.current else { return }
+            self.current = s
+            self.onChange?(s)
+        }
+    }
+}
+
+// MARK: - 小狗（同一张 PNG + Core Animation）
+
+private func loadDogImage() -> CGImage? {
+    guard let url = Bundle.main.url(forResource: "samoyed", withExtension: "png"),
+          let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+    return CGImageSourceCreateImageAtIndex(src, 0, nil)
+}
+
+/// 取原图某点的毛色，用来做眨眼的“眼皮”，保证颜色和这只狗完全一致。
+private func sampleColor(_ img: CGImage, x: Int, y: Int) -> NSColor {
+    var px = [UInt8](repeating: 0, count: 4)
+    let cs = CGColorSpaceCreateDeviceRGB()
+    guard let ctx = CGContext(data: &px, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4, space: cs,
+                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return .white }
+    ctx.draw(img, in: CGRect(x: -x, y: -(img.height - 1 - y), width: img.width, height: img.height))
+    return NSColor(srgbRed: CGFloat(px[0]) / 255, green: CGFloat(px[1]) / 255, blue: CGFloat(px[2]) / 255, alpha: 1)
+}
+
+final class EyelidLayer: CALayer {
+    private let fur = CAShapeLayer()
+    private let arc = CAShapeLayer()
+
+    init(color: NSColor) {
+        super.init()
+        fur.fillColor = color.cgColor
+        arc.fillColor = nil
+        arc.strokeColor = NSColor(hex: 0x3B2A22).cgColor
+        arc.lineCap = .round
+        addSublayer(fur)
+        addSublayer(arc)
+        opacity = 0
+    }
+    override init(layer: Any) { super.init(layer: layer) }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSublayers() {
+        super.layoutSublayers()
+        let b = bounds
+        fur.frame = b
+        fur.path = CGPath(ellipseIn: b, transform: nil)
+        arc.frame = b
+        let p = CGMutablePath()
+        p.move(to: CGPoint(x: b.width * 0.12, y: b.height * 0.62))
+        p.addQuadCurve(to: CGPoint(x: b.width * 0.88, y: b.height * 0.62),
+                       control: CGPoint(x: b.width * 0.5, y: b.height * 0.05))
+        arc.path = p
+        arc.lineWidth = max(0.8, b.width * 0.12)
+    }
+}
+
+final class DogView: NSView {
+    static let size = NSSize(width: 76, height: 72)
+    private let W = DogView.size.width
+    private let H = DogView.size.height
+
+    enum Mode { case working, resting }
+
+    private let dog: CGImage?
+    private let ground = CALayer()
+    private let container = CALayer()      // 狗本体（会呼吸/歪头/点头）
+    private let dogLayer = CALayer()
+    private let lidL: EyelidLayer
+    private let lidR: EyelidLayer
+    private let laptop = CALayer()         // 笔记本（只在工作时出现）
+    private let screenGlow = CALayer()
+    private let pawL = CALayer()
+    private let pawR = CALayer()
+    private let badge = CALayer()
+
+    private var mode: Mode?
+    private var state: PetState?
+
+    var onClick: (() -> Void)?
+    var onDragEnd: (() -> Void)?
+    var onContextMenu: ((NSEvent) -> Void)?
+
+    // 原图坐标（左上为原点的像素）
+    private let eyeL = CGPoint(x: 208, y: 152)
+    private let eyeR = CGPoint(x: 297, y: 147)
+
+    override init(frame frameRect: NSRect) {
+        let img = loadDogImage()
+        dog = img
+        let fur = img.map { sampleColor($0, x: 250, y: 96) } ?? .white
+        lidL = EyelidLayer(color: fur)
+        lidR = EyelidLayer(color: fur)
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        buildLayers()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    override var isFlipped: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    // MARK: 搭层
+
+    private func buildLayers() {
+        guard let root = layer else { return }
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+
+        ground.backgroundColor = NSColor(white: 0, alpha: 0.10).cgColor
+        ground.cornerRadius = 2.5
+        root.addSublayer(ground)
+
+        container.bounds = CGRect(x: 0, y: 0, width: W, height: H)
+        container.anchorPoint = CGPoint(x: 0.5, y: 0)
+        container.position = CGPoint(x: W / 2, y: 0)
+        root.addSublayer(container)
+
+        dogLayer.contents = dog
+        dogLayer.contentsScale = scale
+        dogLayer.minificationFilter = .trilinear
+        dogLayer.magnificationFilter = .linear
+        container.addSublayer(dogLayer)
+        container.addSublayer(lidL)
+        container.addSublayer(lidR)
+
+        // 笔记本：背面朝向我们（银色盖子 + 发光 logo），狗坐在后面
+        let lid = CAGradientLayer()
+        lid.colors = [NSColor(hex: 0xEEF0F5).cgColor, NSColor(hex: 0xC9CDD8).cgColor]
+        lid.startPoint = CGPoint(x: 0.5, y: 1); lid.endPoint = CGPoint(x: 0.5, y: 0)
+        lid.frame = CGRect(x: 7, y: 3, width: 62, height: 23)
+        lid.cornerRadius = 5
+        lid.borderWidth = 0.6
+        lid.borderColor = NSColor(hex: 0xA9AEBB).cgColor
+        let base = CALayer()
+        base.frame = CGRect(x: 3, y: 0, width: 70, height: 3.5)
+        base.cornerRadius = 1.75
+        base.backgroundColor = NSColor(hex: 0xB3B8C5).cgColor
+        screenGlow.bounds = CGRect(x: 0, y: 0, width: 6, height: 6)
+        screenGlow.position = CGPoint(x: 31, y: 11.5)
+        screenGlow.cornerRadius = 3
+        screenGlow.backgroundColor = NSColor.white.cgColor
+        screenGlow.shadowColor = NSColor(hex: 0x7FD1FF).cgColor
+        screenGlow.shadowOpacity = 0.9
+        screenGlow.shadowRadius = 3
+        screenGlow.shadowOffset = .zero
+        lid.addSublayer(screenGlow)
+        laptop.addSublayer(base)
+        laptop.addSublayer(lid)
+        laptop.frame = CGRect(x: 0, y: 0, width: W, height: H)
+        root.addSublayer(laptop)
+
+        // 爪子：从原图里把真爪子裁出来
+        if let dog = dog {
+            for (layer, rect) in [(pawL, CGRect(x: 146, y: 424, width: 96, height: 76)),
+                                  (pawR, CGRect(x: 272, y: 424, width: 104, height: 76))] {
+                layer.contents = dog.cropping(to: rect)
+                layer.contentsScale = scale
+                layer.minificationFilter = .trilinear
+                layer.bounds = CGRect(x: 0, y: 0, width: rect.width * 0.135, height: rect.height * 0.135)
+                let fade = CAGradientLayer()           // 爪子上沿渐隐，和狗的胸毛融在一起
+                fade.frame = layer.bounds
+                fade.colors = [NSColor.clear.cgColor, NSColor.white.cgColor]
+                fade.startPoint = CGPoint(x: 0.5, y: 1); fade.endPoint = CGPoint(x: 0.5, y: 0)
+                fade.locations = [0.0, 0.45]
+                layer.mask = fade
+                root.addSublayer(layer)
+            }
+            pawL.position = CGPoint(x: 27, y: 25)
+            pawR.position = CGPoint(x: 49.5, y: 25)
+        }
+
+        badge.bounds = CGRect(x: 0, y: 0, width: 10, height: 10)
+        badge.position = CGPoint(x: W - 9, y: H - 9)
+        badge.cornerRadius = 5
+        badge.borderWidth = 1.5
+        badge.borderColor = NSColor.white.cgColor
+        badge.shadowOpacity = 0.25
+        badge.shadowRadius = 1
+        badge.shadowOffset = CGSize(width: 0, height: -0.5)
+        root.addSublayer(badge)
+    }
+
+    /// 按模式摆放狗（待机：整只狗；工作：只露出头和胸，坐在笔记本后面）。
+    private func layoutDog(_ mode: Mode) {
+        let s: CGFloat = (mode == .working) ? 0.150 : 0.118
+        let size = 512 * s
+        let origin: CGPoint
+        if mode == .working {
+            origin = CGPoint(x: W / 2 - 257 * s, y: (H - 3) - 492 * s)
+        } else {
+            origin = CGPoint(x: W / 2 - 257 * s, y: 4 - 17 * s)
+        }
+        dogLayer.frame = CGRect(origin: origin, size: CGSize(width: size, height: size))
+
+        func place(_ lid: EyelidLayer, _ p: CGPoint) {
+            lid.bounds = CGRect(x: 0, y: 0, width: 52 * s, height: 46 * s)
+            lid.position = CGPoint(x: origin.x + p.x * s, y: origin.y + (512 - p.y) * s)
+        }
+        place(lidL, eyeL)
+        place(lidR, eyeR)
+
+        ground.frame = CGRect(x: W / 2 - 19, y: 0.5, width: 38, height: 5)
+        ground.isHidden = (mode == .working)
+        laptop.isHidden = (mode != .working)
+        pawL.isHidden = (mode != .working)
+        pawR.isHidden = (mode != .working)
+    }
+
+    // MARK: 状态 → 外观 / 动画
+
+    func apply(_ newState: PetState) {
+        let newMode: Mode = (newState == .running) ? .working : .resting
+        let modeChanged = newMode != mode
+        let stateChanged = newState != state
+        let previous = state
+        mode = newMode
+        state = newState
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if modeChanged { layoutDog(newMode) }
+        badge.backgroundColor = newState.color.cgColor
+        badge.removeAnimation(forKey: "pulse")
+        if newState == .running {
+            let a = CABasicAnimation(keyPath: "transform.scale")
+            a.fromValue = 1.0; a.toValue = 1.22
+            a.duration = 0.8; a.autoreverses = true; a.repeatCount = .infinity
+            a.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            badge.add(a, forKey: "pulse")
+        }
+        CATransaction.commit()
+
+        if modeChanged || stateChanged { restartAnimations(newMode, newState) }
+        if newState == .done, previous != nil, previous != .done { hop() }
+        toolTip = nil
+    }
+
+    private func blink(_ layer: CALayer, period: CFTimeInterval, offset: CFTimeInterval) {
+        let a = CAKeyframeAnimation(keyPath: "opacity")
+        a.values = [0, 0, 1, 1, 0, 0]
+        a.keyTimes = [0, 0.90, 0.915, 0.945, 0.96, 1]
+        a.duration = period
+        a.repeatCount = .infinity
+        a.timeOffset = offset
+        layer.add(a, forKey: "blink")
+    }
+
+    private func restartAnimations(_ mode: Mode, _ state: PetState) {
+        for l in [container, lidL, lidR, pawL, pawR, screenGlow, ground] { l.removeAllAnimations() }
+        blink(lidL, period: 4.6, offset: 0)
+        blink(lidR, period: 4.6, offset: 0)
+
+        if mode == .working {
+            // 点头敲键盘的节奏
+            let bob = CABasicAnimation(keyPath: "transform.translation.y")
+            bob.fromValue = 0; bob.toValue = -1.0
+            bob.duration = 0.30; bob.autoreverses = true; bob.repeatCount = .infinity
+            bob.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            container.add(bob, forKey: "bob")
+
+            let look = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+            look.values = [0, 0.03, 0.03, -0.03, -0.03, 0]
+            look.keyTimes = [0, 0.2, 0.45, 0.6, 0.85, 1]
+            look.duration = 5; look.repeatCount = .infinity
+            container.add(look, forKey: "look")
+
+            for (paw, delay) in [(pawL, 0.0), (pawR, 0.15)] {
+                let tap = CABasicAnimation(keyPath: "transform.translation.y")
+                tap.fromValue = 0; tap.toValue = 3.2
+                tap.duration = 0.15; tap.autoreverses = true; tap.repeatCount = .infinity
+                tap.timeOffset = delay
+                tap.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                paw.add(tap, forKey: "tap")
+            }
+            let glow = CABasicAnimation(keyPath: "opacity")
+            glow.fromValue = 1; glow.toValue = 0.45
+            glow.duration = 0.9; glow.autoreverses = true; glow.repeatCount = .infinity
+            screenGlow.add(glow, forKey: "glow")
+        } else {
+            // 待机：呼吸 + 偶尔歪头
+            let breathe = CABasicAnimation(keyPath: "transform.scale.y")
+            breathe.fromValue = 1.0; breathe.toValue = 1.035
+            breathe.duration = state == .waiting ? 1.1 : 1.7
+            breathe.autoreverses = true; breathe.repeatCount = .infinity
+            breathe.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            container.add(breathe, forKey: "breathe")
+
+            let amp: CGFloat = state == .waiting ? 0.10 : 0.06
+            let tilt = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+            tilt.values = [0, 0, amp, amp, 0, 0, -amp, -amp, 0, 0]
+            tilt.keyTimes = [0, 0.10, 0.18, 0.34, 0.42, 0.58, 0.66, 0.82, 0.90, 1]
+            tilt.duration = state == .waiting ? 5 : 9
+            tilt.repeatCount = .infinity
+            tilt.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 9)
+            container.add(tilt, forKey: "tilt")
+
+            let sway = CAKeyframeAnimation(keyPath: "transform.translation.x")
+            sway.values = [0, 0.8, 0, -0.8, 0]
+            sway.duration = 3.2; sway.repeatCount = .infinity
+            sway.timingFunctions = Array(repeating: CAMediaTimingFunction(name: .easeInEaseOut), count: 4)
+            container.add(sway, forKey: "sway")
+        }
+    }
+
+    /// 任务完成时开心地蹦两下
+    private func hop() {
+        let a = CAKeyframeAnimation(keyPath: "position.y")
+        a.values = [0, 7, 0, 4, 0]
+        a.keyTimes = [0, 0.25, 0.5, 0.75, 1]
+        a.duration = 0.7
+        a.isAdditive = true
+        container.add(a, forKey: "hop")
+    }
+
+    // MARK: 鼠标：拖动 vs 点击
+
+    private var downMouse = NSPoint.zero
+    private var downOrigin = NSPoint.zero
+    private var moved: CGFloat = 0
+
+    override func mouseDown(with event: NSEvent) {
+        downMouse = NSEvent.mouseLocation
+        downOrigin = window?.frame.origin ?? .zero
+        moved = 0
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let now = NSEvent.mouseLocation
+        let dx = now.x - downMouse.x, dy = now.y - downMouse.y
+        moved = max(moved, hypot(dx, dy))
+        guard moved >= 5 || window?.frame.origin != downOrigin else { return }
+        window?.setFrameOrigin(NSPoint(x: downOrigin.x + dx, y: downOrigin.y + dy))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if moved < 5 {
+            window?.setFrameOrigin(downOrigin)
+            onClick?()
+        } else {
+            onDragEnd?()
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onContextMenu?(event) }
+}
+
+// MARK: - 详情卡
+
+final class PillButton: NSButton {
+    init(title: String, color: NSColor, target: AnyObject?, action: Selector) {
+        super.init(frame: .zero)
+        self.target = target
+        self.action = action
+        isBordered = false
+        wantsLayer = true
+        layer?.cornerRadius = 10
+        layer?.backgroundColor = Pal.chip.cgColor
+        attributedTitle = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .medium),
+            .foregroundColor: color,
+        ])
+        translatesAutoresizingMaskIntoConstraints = false
+        heightAnchor.constraint(equalToConstant: 22).isActive = true
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var intrinsicContentSize: NSSize {
+        let s = super.intrinsicContentSize
+        return NSSize(width: s.width + 18, height: 22)
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class CardView: NSView {
+    static let width: CGFloat = 228
+    private let pad: CGFloat = 14
+    private let tailH: CGFloat = 7
+
+    var tailX: CGFloat = 114 { didSet { needsDisplay = true } }
+    var tailAtBottom = true { didSet { updatePadding(); needsDisplay = true } }
+
+    private let title = NSTextField(wrappingLabelWithString: "")
+    private let dot = NSView()
+    private let stateLabel = NSTextField(labelWithString: "")
+    private let timeLabel = NSTextField(labelWithString: "")
+    private let detail = NSTextField(wrappingLabelWithString: "")
+    private let loginBox = NSButton(checkboxWithTitle: "开机启动", target: nil, action: nil)
+    private let stack = NSStackView()
+    private var topC: NSLayoutConstraint!
+    private var bottomC: NSLayoutConstraint!
+
+    var onRefresh: (() -> Void)?
+    var onQuit: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        build()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func build() {
+        title.font = .systemFont(ofSize: 14, weight: .semibold)
+        title.textColor = Pal.caramel
+        title.maximumNumberOfLines = 2
+        title.lineBreakMode = .byTruncatingTail
+
+        dot.wantsLayer = true
+        dot.layer?.cornerRadius = 4
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.widthAnchor.constraint(equalToConstant: 8).isActive = true
+        dot.heightAnchor.constraint(equalToConstant: 8).isActive = true
+
+        stateLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        stateLabel.textColor = Pal.brown
+        timeLabel.font = .systemFont(ofSize: 11)
+        timeLabel.textColor = Pal.softBrown
+        timeLabel.alignment = .right
+        timeLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let spacerA = NSView()
+        spacerA.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let stateRow = NSStackView(views: [dot, stateLabel, spacerA, timeLabel])
+        stateRow.orientation = .horizontal
+        stateRow.alignment = .centerY
+        stateRow.spacing = 6
+
+        detail.font = .systemFont(ofSize: 12.5)
+        detail.textColor = Pal.brown
+        detail.maximumNumberOfLines = 5
+        detail.lineBreakMode = .byTruncatingTail
+
+        let refresh = PillButton(title: "刷新", color: Pal.brown, target: self, action: #selector(tapRefresh))
+        let quit = PillButton(title: "退出", color: NSColor(hex: 0xB5603F), target: self, action: #selector(tapQuit))
+        loginBox.controlSize = .small
+        loginBox.font = .systemFont(ofSize: 11)
+        loginBox.attributedTitle = NSAttributedString(string: "开机启动", attributes: [
+            .font: NSFont.systemFont(ofSize: 11), .foregroundColor: Pal.softBrown])
+        loginBox.target = self
+        loginBox.action = #selector(toggleLogin)
+        loginBox.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        let spacerB = NSView()
+        spacerB.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let buttons = NSStackView(views: [refresh, quit, spacerB, loginBox])
+        buttons.orientation = .horizontal
+        buttons.alignment = .centerY
+        buttons.spacing = 6
+
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        for v in [title, stateRow, detail, buttons] { stack.addArrangedSubview(v) }
+        stack.setCustomSpacing(10, after: detail)
+        addSubview(stack)
+
+        let inner = CardView.width - pad * 2
+        for v in [title, stateRow, detail, buttons] {
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.widthAnchor.constraint(equalToConstant: inner).isActive = true
+        }
+        title.preferredMaxLayoutWidth = inner
+        detail.preferredMaxLayoutWidth = inner
+
+        topC = stack.topAnchor.constraint(equalTo: topAnchor, constant: pad)
+        bottomC = bottomAnchor.constraint(equalTo: stack.bottomAnchor, constant: pad + tailH)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: pad), topC, bottomC,
+        ])
+    }
+
+    private func updatePadding() {
+        topC.constant = tailAtBottom ? pad : pad + tailH
+        bottomC.constant = tailAtBottom ? pad + tailH : pad
+    }
+
+    func update(_ s: PetStatus) {
+        func set(_ f: NSTextField, _ v: String) { if f.stringValue != v { f.stringValue = v } }
+        set(title, s.task)
+        set(stateLabel, s.state.label)
+        dot.layer?.backgroundColor = s.state.color.cgColor
+        set(detail, s.detail.isEmpty ? "（没有更多细节）" : s.detail)
+        var t = CardView.relative(s.lastActivity)
+        if s.state == .running, let d = s.lastActivity, Date().timeIntervalSince(d) > 30 * 60 { t += " · 可能已过期" }
+        set(timeLabel, t)
+    }
+
+    static func relative(_ d: Date?) -> String {
+        guard let d = d else { return "—" }
+        let sec = max(0, Date().timeIntervalSince(d))
+        switch sec {
+        case ..<60: return "刚刚"
+        case ..<3600: return "\(Int(sec / 60)) 分钟前"
+        case ..<86400: return "\(Int(sec / 3600)) 小时前"
+        default: return "\(Int(sec / 86400)) 天前"
+        }
+    }
+
+    func preferredSize() -> NSSize {
+        layoutSubtreeIfNeeded()
+        let h = stack.fittingSize.height + pad * 2 + tailH
+        return NSSize(width: CardView.width, height: ceil(h))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let r = bounds
+        let body = tailAtBottom
+            ? NSRect(x: 0, y: tailH, width: r.width, height: r.height - tailH)
+            : NSRect(x: 0, y: 0, width: r.width, height: r.height - tailH)
+        let path = NSBezierPath(roundedRect: body.insetBy(dx: 0.5, dy: 0.5), xRadius: 14, yRadius: 14)
+        let x = min(max(tailX, 24), r.width - 24)
+        let tail = NSBezierPath()
+        if tailAtBottom {
+            tail.move(to: NSPoint(x: x - 7, y: tailH))
+            tail.line(to: NSPoint(x: x, y: 0.5))
+            tail.line(to: NSPoint(x: x + 7, y: tailH))
+        } else {
+            tail.move(to: NSPoint(x: x - 7, y: r.height - tailH))
+            tail.line(to: NSPoint(x: x, y: r.height - 0.5))
+            tail.line(to: NSPoint(x: x + 7, y: r.height - tailH))
+        }
+        tail.close()
+        path.append(tail)
+        Pal.cream.setFill(); path.fill()
+        Pal.border.setStroke(); path.lineWidth = 1; path.stroke()
+        // 盖住尾巴根部的描边，让它和卡片连成一体
+        Pal.cream.setFill()
+        let y0 = tailAtBottom ? tailH - 1 : r.height - tailH - 1
+        NSRect(x: x - 6.2, y: y0, width: 12.4, height: 2).fill()
+    }
+
+    @objc private func tapRefresh() { onRefresh?() }
+    @objc private func tapQuit() { onQuit?() }
+    @objc private func toggleLogin() {
+        do {
+            if loginBox.state == .on { try SMAppService.mainApp.register() }
+            else { try SMAppService.mainApp.unregister() }
+        } catch {
+            NSLog("SamoyedPet: login item change failed: \(error)")
+            loginBox.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
+        }
+    }
+}
+
+// MARK: - 窗口 & 应用
+
+final class FloatingPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(size: NSSize) {
+        super.init(contentRect: NSRect(origin: .zero, size: size),
+                   styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        level = .floating
+        isReleasedWhenClosed = false
+        hidesOnDeactivate = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+    }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let store = StatusStore()
+    private var petPanel: FloatingPanel!
+    private var cardPanel: FloatingPanel!
+    private var dogView: DogView!
+    private var card: CardView!
+    private var clickMonitors: [Any] = []
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        dogView = DogView(frame: NSRect(origin: .zero, size: DogView.size))
+        petPanel = FloatingPanel(size: DogView.size)
+        petPanel.hasShadow = false
+        petPanel.contentView = dogView
+        petPanel.setFrameOrigin(initialOrigin())
+
+        card = CardView(frame: NSRect(x: 0, y: 0, width: CardView.width, height: 140))
+        card.onRefresh = { [weak self] in self?.store.refreshNow() }
+        card.onQuit = { NSApp.terminate(nil) }
+        cardPanel = FloatingPanel(size: card.frame.size)
+        cardPanel.hasShadow = true
+        cardPanel.contentView = card
+
+        dogView.apply(.idle)
+        dogView.onClick = { [weak self] in self?.toggleCard() }
+        dogView.onDragEnd = { [weak self] in self?.dragEnded() }
+        dogView.onContextMenu = { [weak self] e in self?.showMenu(e) }
+
+        store.onChange = { [weak self] s in self?.statusChanged(s) }
+        store.start()
+
+        petPanel.orderFrontRegardless()
+
+        // 点屏幕上其他任何地方（别的 App、桌面）都收起卡片
+        let global = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] _ in
+            self?.hideCard()
+        }
+        if let g = global { clickMonitors.append(g) }
+        // 点在本 App 的其他窗口上（不是小狗、不是卡片）也收起
+        let local = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
+            if let self = self, e.window !== self.petPanel, e.window !== self.cardPanel { self.hideCard() }
+            return e
+        }
+        if let l = local { clickMonitors.append(l) }
+
+        // 显示器变化后确保小狗还在屏幕里
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
+                                               object: nil, queue: .main) { [weak self] _ in self?.clampPet() }
+
+        // 卡片开着时让“x 分钟前”走字（每 15 秒，纯文字刷新，开销可忽略）
+        Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            guard let self = self, self.cardPanel.isVisible else { return }
+            self.card.update(self.store.current)
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    // MARK: 位置
+
+    private func initialOrigin() -> NSPoint {
+        let d = UserDefaults.standard
+        if let s = d.string(forKey: "petOrigin") {
+            let p = NSPointFromString(s)
+            let r = NSRect(origin: p, size: DogView.size)
+            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(r) }) { return p }
+        }
+        let vf = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        return NSPoint(x: vf.maxX - DogView.size.width - 24, y: vf.minY + 16)
+    }
+
+    private func clampPet() {
+        let r = petPanel.frame
+        guard !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(r) }) else { return }
+        petPanel.setFrameOrigin(initialOrigin())
+    }
+
+    private func dragEnded() {
+        UserDefaults.standard.set(NSStringFromPoint(petPanel.frame.origin), forKey: "petOrigin")
+        if cardPanel.isVisible { positionCard() }
+    }
+
+    // MARK: 状态
+
+    private func statusChanged(_ s: PetStatus) {
+        dogView.apply(s.state)
+        if cardPanel.isVisible {
+            card.update(s)
+            positionCard()
+        }
+    }
+
+    // MARK: 卡片
+
+    private func toggleCard() { cardPanel.isVisible ? hideCard() : showCard() }
+
+    private func showCard() {
+        card.update(store.current)
+        positionCard()
+        cardPanel.alphaValue = 0
+        petPanel.addChildWindow(cardPanel, ordered: .above)
+        cardPanel.orderFront(nil)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            cardPanel.animator().alphaValue = 1
+        }
+    }
+
+    private func hideCard() {
+        guard cardPanel.isVisible else { return }
+        petPanel.removeChildWindow(cardPanel)
+        cardPanel.orderOut(nil)
+    }
+
+    private func positionCard() {
+        let dog = petPanel.frame
+        let vf = (petPanel.screen ?? NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        // 先按“卡片在上”估高度，放不下再翻到下面
+        card.tailAtBottom = true
+        var size = card.preferredSize()
+        let above = dog.maxY - 8 + size.height <= vf.maxY
+        if !above {
+            card.tailAtBottom = false
+            size = card.preferredSize()
+        }
+        let x = min(max(dog.midX - size.width / 2, vf.minX + 6), vf.maxX - size.width - 6)
+        let y = above ? dog.maxY - 8 : dog.minY - size.height + 8
+        card.tailX = dog.midX - x
+        cardPanel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: true)
+    }
+
+    private func showMenu(_ event: NSEvent) {
+        let menu = NSMenu()
+        let refresh = menu.addItem(withTitle: "刷新状态", action: #selector(menuRefresh), keyEquivalent: "")
+        refresh.target = self
+        menu.addItem(.separator())
+        let quit = menu.addItem(withTitle: "退出", action: #selector(menuQuit), keyEquivalent: "")
+        quit.target = self
+        NSMenu.popUpContextMenu(menu, with: event, for: dogView)
+    }
+    @objc private func menuRefresh() { store.refreshNow() }
+    @objc private func menuQuit() { NSApp.terminate(nil) }
+}
+
+
+// MARK: - 调试：--snapshot <目录> 把各状态渲染成 PNG（不显示窗口）
+
+func renderSnapshots(to dir: String) {
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    func png(_ rep: NSBitmapImageRep, _ name: String) {
+        try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/" + name))
+    }
+    for st in [PetState.running, .idle, .waiting, .done] {
+        let v = DogView(frame: NSRect(origin: .zero, size: DogView.size))
+        v.apply(st)
+        let scale = 6
+        let w = Int(DogView.size.width) * scale, h = Int(DogView.size.height) * scale
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                   colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        let ctx = NSGraphicsContext(bitmapImageRep: rep)!
+        NSGraphicsContext.current = ctx
+        // 浅灰底，方便看白狗
+        NSColor(hex: 0xD8DCE6).setFill(); NSRect(x: 0, y: 0, width: w, height: h).fill()
+        ctx.cgContext.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        v.layer?.render(in: ctx.cgContext)
+        png(rep, "dog-\(st.rawValue).png")
+    }
+    let c = CardView(frame: NSRect(x: 0, y: 0, width: CardView.width, height: 140))
+    c.update(StatusLoader.load())
+    let size = c.preferredSize()
+    c.frame = NSRect(origin: .zero, size: size)
+    c.layoutSubtreeIfNeeded()
+    let rep = c.bitmapImageRepForCachingDisplay(in: c.bounds)!
+    c.cacheDisplay(in: c.bounds, to: rep)
+    png(rep, "card.png")
+}
+
+// MARK: - 入口
+
+@main
+enum Main {
+    static func main() {
+        let app = NSApplication.shared
+        if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
+            renderSnapshots(to: CommandLine.arguments[i + 1]); return
+        }
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}

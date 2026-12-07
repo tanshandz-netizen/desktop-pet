@@ -1,0 +1,7 @@
+.DS_Store
+__pycache__/
+.build/
+*.app/
+/HANDOFF_TO_T3.md
+/status.json
+/samoyed-original.png
