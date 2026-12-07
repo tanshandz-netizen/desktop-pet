@@ -699,6 +699,7 @@ final class CardView: NSView {
 
     var onRefresh: (() -> Void)?
     var onQuit: (() -> Void)?
+    var onScreenOff: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -738,6 +739,8 @@ final class CardView: NSView {
         detail.lineBreakMode = .byTruncatingTail
 
         let refresh = PillButton(title: "刷新", color: Pal.brown, target: self, action: #selector(tapRefresh))
+        let screenOff = PillButton(title: "关屏", color: Pal.brown, target: self, action: #selector(tapScreenOff))
+        screenOff.toolTip = "关闭所有屏幕（含外接显示器），任务继续运行；动鼠标或按键即可亮屏"
         let quit = PillButton(title: "退出", color: NSColor(hex: 0xB5603F), target: self, action: #selector(tapQuit))
         loginBox.controlSize = .small
         loginBox.font = .systemFont(ofSize: 11)
@@ -748,7 +751,7 @@ final class CardView: NSView {
         loginBox.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
         let spacerB = NSView()
         spacerB.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let buttons = NSStackView(views: [refresh, quit, spacerB, loginBox])
+        let buttons = NSStackView(views: [refresh, screenOff, quit, spacerB])
         buttons.orientation = .horizontal
         buttons.alignment = .centerY
         buttons.spacing = 6
@@ -757,12 +760,13 @@ final class CardView: NSView {
         stack.alignment = .leading
         stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for v in [title, stateRow, detail, tasks, buttons] { stack.addArrangedSubview(v) }
+        let loginRow = NSStackView(views: [loginBox])
+        for v in [title, stateRow, detail, tasks, buttons, loginRow] { stack.addArrangedSubview(v) }
         stack.setCustomSpacing(10, after: detail)
         addSubview(stack)
 
         let inner = CardView.width - pad * 2
-        for v in [title, stateRow, detail, tasks, buttons] {
+        for v in [title, stateRow, detail, tasks, buttons, loginRow] {
             v.translatesAutoresizingMaskIntoConstraints = false
             v.widthAnchor.constraint(equalToConstant: inner).isActive = true
         }
@@ -839,6 +843,7 @@ final class CardView: NSView {
 
     @objc private func tapRefresh() { onRefresh?() }
     @objc private func tapQuit() { onQuit?() }
+    @objc private func tapScreenOff() { onScreenOff?() }
     @objc private func toggleLogin() {
         do {
             if loginBox.state == .on { try SMAppService.mainApp.register() }
@@ -942,6 +947,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         card = CardView(frame: NSRect(x: 0, y: 0, width: CardView.width, height: 140))
         card.onRefresh = { [weak self] in self?.store.refreshNow() }
         card.onQuit = { NSApp.terminate(nil) }
+        card.onScreenOff = { [weak self] in self?.hideCard(); ScreenOffMode.shared.start() }
         cardPanel = FloatingPanel(size: card.frame.size)
         cardPanel.hasShadow = true
         cardPanel.contentView = card
@@ -1097,6 +1103,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let refresh = menu.addItem(withTitle: "刷新状态", action: #selector(menuRefresh), keyEquivalent: "")
         refresh.target = self
+        let off = menu.addItem(withTitle: "关闭屏幕（任务继续跑）", action: #selector(menuScreenOff), keyEquivalent: "")
+        off.target = self
         let followMuse = menu.addItem(withTitle: "跟随 Muse 工作状态", action: #selector(toggleMuseStatus), keyEquivalent: "")
         followMuse.target = self
         followMuse.state = UserDefaults.standard.bool(forKey: MuseStatus.preference) ? .on : .off
@@ -1196,6 +1204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         store.refreshNow()
     }
+    @objc private func menuScreenOff() { ScreenOffMode.shared.start() }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 }
 
