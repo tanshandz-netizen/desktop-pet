@@ -1,9 +1,8 @@
 // SamoyedPet v2 — Muse 的桌面宠物（纯 AppKit + Core Animation，从头重写）
 //
 // 设计原则（吸取前五轮的教训）：
-//  * 不用 SwiftUI、不用 GIF：狗就是 Resources/samoyed.png 那只原图，
-//    所有动作（呼吸、歪头、眨眼、敲键盘）都是对这张图做 Core Animation 变换，
-//    所以待机/工作永远是“同一只狗”，而且动画跑在 GPU 上，拖动时不会重载、不会闪。
+//  * 使用同一只萨摩耶的正面、侧坐、趴卧和看电脑的图像。
+//    姿势和道具都用 Core Animation 播放，拖动时无需重载。
 //  * 拖动 = 自己处理 mouseDown/Dragged/Up（用 NSEvent.mouseLocation 算位移），
 //    位移 < 5px 才算点击，不会再出现“拖动误触开卡”或“点击没反应”。
 //  * 小狗窗口和详情卡是两个独立小窗口（卡片是小狗的子窗口，自动跟着走），
@@ -157,8 +156,8 @@ final class StatusStore {
 
 // MARK: - 小狗（同一张 PNG + Core Animation）
 
-private func loadDogImage() -> CGImage? {
-    guard let url = Bundle.main.url(forResource: "samoyed", withExtension: "png"),
+private func loadDogImage(_ name: String) -> CGImage? {
+    guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
           let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
     return CGImageSourceCreateImageAtIndex(src, 0, nil)
 }
@@ -241,7 +240,15 @@ final class DogView: NSView {
         }
     }
 
-    private let dog: CGImage?
+    private enum Portrait: String, CaseIterable {
+        case front = "samoyed"
+        case seated = "samoyed-seated"
+        case lying = "samoyed-lying"
+        case computer = "samoyed-at-computer"
+    }
+
+    private let portraits: [Portrait: CGImage]
+    private var portrait = Portrait.front
     private let ground = CALayer()
     private let container = CALayer()      // 狗本体（会呼吸/歪头/点头）
     private let dogLayer = CALayer()
@@ -262,14 +269,11 @@ final class DogView: NSView {
     var onDragEnd: (() -> Void)?
     var onContextMenu: ((NSEvent) -> Void)?
 
-    // 原图坐标（左上为原点的像素）
-    private let eyeL = CGPoint(x: 208, y: 152)
-    private let eyeR = CGPoint(x: 297, y: 147)
-
     override init(frame frameRect: NSRect) {
-        let img = loadDogImage()
-        dog = img
-        let fur = img.map { sampleColor($0, x: 250, y: 96) } ?? .white
+        portraits = Dictionary(uniqueKeysWithValues: Portrait.allCases.compactMap { portrait in
+            loadDogImage(portrait.rawValue).map { (portrait, $0) }
+        })
+        let fur = portraits[.front].map { sampleColor($0, x: 250, y: 96) } ?? .white
         lidL = EyelidLayer(color: fur)
         lidR = EyelidLayer(color: fur)
         super.init(frame: frameRect)
@@ -297,7 +301,6 @@ final class DogView: NSView {
         container.position = CGPoint(x: W / 2, y: 0)
         root.addSublayer(container)
 
-        dogLayer.contents = dog
         dogLayer.contentsScale = scale
         dogLayer.minificationFilter = .trilinear
         dogLayer.magnificationFilter = .linear
@@ -333,7 +336,7 @@ final class DogView: NSView {
         props = DogActionProps(in: root)
 
         // 爪子：从原图里把真爪子裁出来
-        if let dog = dog {
+        if let dog = portraits[.front] {
             for (layer, rect) in [(pawL, CGRect(x: 146, y: 424, width: 96, height: 76)),
                                   (pawR, CGRect(x: 272, y: 424, width: 104, height: 76))] {
                 layer.contents = dog.cropping(to: rect)
@@ -364,34 +367,58 @@ final class DogView: NSView {
     }
 
     private func layoutDog(_ mode: Mode) {
-        let scale: CGFloat
-        let center: CGFloat
-        let baseline: CGFloat
+        let pose: (portrait: Portrait, width: CGFloat, center: CGFloat, y: CGFloat, mirrored: Bool)
         switch mode {
-        case .typing: (scale, center, baseline) = (0.15, 38, -5)
-        case .reading, .writing: (scale, center, baseline) = (0.136, 37, 0.8)
-        case .monitor: (scale, center, baseline) = (0.119, 22, 3)
-        case .search: (scale, center, baseline) = (0.125, 27, 3)
-        case .thinking: (scale, center, baseline) = (0.125, 30, 3)
-        case .waiting: (scale, center, baseline) = (0.112, 27, 2)
-        case .celebration: (scale, center, baseline) = (0.116, 34, 2)
-        case .resting: (scale, center, baseline) = (0.118, 38, 2)
+        case .typing: pose = (.front, 77, 38, -5, false)
+        case .reading: pose = (.seated, 55, 38, 4, false)
+        case .writing: pose = (.seated, 55, 37, 4, true)
+        case .monitor: pose = (.computer, 71, 38, 5, false)
+        case .search: pose = (.seated, 49, 27, 4, true)
+        case .thinking: pose = (.seated, 51, 30, 3, false)
+        case .waiting: pose = (.lying, 53, 27, 3, true)
+        case .celebration: pose = (.front, 59, 34, 2, false)
+        case .resting: pose = (.front, 60, 38, 2, false)
         }
-        let origin = CGPoint(x: center - 257 * scale, y: baseline)
-        dogLayer.frame = CGRect(origin: origin, size: CGSize(width: 512 * scale, height: 512 * scale))
 
-        for (lid, point) in [(lidL, eyeL), (lidR, eyeR)] {
-            lid.bounds = CGRect(x: 0, y: 0, width: 52 * scale, height: 46 * scale)
-            lid.position = CGPoint(x: origin.x + point.x * scale, y: origin.y + (512 - point.y) * scale)
-        }
+        portrait = portraits[pose.portrait] == nil ? .front : pose.portrait
+        let image = portraits[portrait]
+        let isMirrored = portrait != .front && pose.mirrored
+        let width = portrait == pose.portrait ? pose.width : 60
+        let ratio = image.map { CGFloat($0.height) / CGFloat($0.width) } ?? 1
+        let center = mode == .monitor && portrait == .front ? 22 : pose.center
+        let frame = CGRect(x: center - width / 2, y: pose.y, width: width, height: width * ratio)
+        dogLayer.contents = image
+        dogLayer.setAffineTransform(.identity)
+        dogLayer.frame = frame
+        if isMirrored { dogLayer.setAffineTransform(CGAffineTransform(scaleX: -1, y: 1)) }
+        placeLids(in: frame, sourceWidth: CGFloat(image?.width ?? 512), mirrored: isMirrored)
 
         ground.frame = CGRect(x: center - 19, y: 0.5, width: 38, height: 5)
-        ground.isHidden = mode == .typing
+        ground.isHidden = mode == .typing || portrait == .computer
         laptop.isHidden = mode != .typing
         pawL.isHidden = mode != .typing && mode != .writing && mode != .reading
         pawR.isHidden = pawL.isHidden
         pawL.position = CGPoint(x: 27, y: mode == .typing ? 25 : 21)
         pawR.position = CGPoint(x: 49.5, y: mode == .typing ? 25 : 22)
+    }
+
+    private func placeLids(in frame: CGRect, sourceWidth: CGFloat, mirrored: Bool) {
+        // Eye centers and sizes are measured on each transparent cutout.
+        let eyes: [(CGFloat, CGFloat, CGFloat, CGFloat)]
+        switch portrait {
+        case .front: eyes = [(208, 152, 52, 46), (297, 147, 52, 46)]
+        case .seated: eyes = [(67, 85, 26, 28), (131, 89, 29, 28)]
+        case .computer: eyes = [(171, 130, 29, 29), (231, 129, 21, 25)]
+        case .lying: eyes = []
+        }
+        lidL.isHidden = eyes.isEmpty
+        lidR.isHidden = eyes.isEmpty
+        let scale = frame.width / sourceWidth
+        for (lid, eye) in zip([lidL, lidR], eyes) {
+            let x = mirrored ? sourceWidth - eye.0 : eye.0
+            lid.bounds = CGRect(x: 0, y: 0, width: eye.2 * scale, height: eye.3 * scale)
+            lid.position = CGPoint(x: frame.minX + x * scale, y: frame.maxY - eye.1 * scale)
+        }
     }
 
     func apply(_ newState: PetState, activity: MuseActivity? = nil) {
@@ -444,14 +471,14 @@ final class DogView: NSView {
         for layer in [container, lidL, lidR, pawL, pawR, screenGlow] { layer.removeAllAnimations() }
         blink(lidL, period: 4.6, offset: 0)
         blink(lidR, period: 4.6, offset: 0)
-        props?.show(mode.scene)
+        props?.show(mode.scene, usingComputerPortrait: portrait == .computer)
 
         switch mode {
         case .typing:
             animateTyping()
         case .monitor:
-            loop("transform.rotation.z", on: container, values: [0, -0.045, 0.07, 0.07, 0],
-                 duration: 3.6, name: "followScreen")
+            let sway = portrait == .computer ? [0, -0.012, 0.016, 0] : [0, -0.045, 0.07, 0.07, 0]
+            loop("transform.rotation.z", on: container, values: sway, duration: 3.6, name: "followScreen")
         case .reading:
             loop("transform.rotation.z", on: container, values: [0, -0.05, 0.04, -0.035, 0],
                  duration: 3.7, name: "readAcross")
@@ -471,8 +498,8 @@ final class DogView: NSView {
             loop("transform.rotation.z", on: container, values: [0, -0.09, -0.09, 0.03, 0],
                  duration: 4, name: "ponder")
         case .waiting:
-            loop("transform.rotation.z", on: container, values: [0, -0.06, -0.06, 0],
-                 duration: 4.2, name: "wait")
+            loop("transform.scale.y", on: container, values: [1, 1.035, 1],
+                 duration: 3.2, name: "wait")
         case .celebration:
             break
         case .resting:

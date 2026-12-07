@@ -9,6 +9,7 @@ final class DogActionProps {
     private let screen = CALayer()
     private let scanLine = CALayer()
     private let cursor = CALayer()
+    private let portraitLight = CALayer()
     private let book = CALayer()
     private let turningPage = CALayer()
     private let notes = CALayer()
@@ -27,29 +28,34 @@ final class DogActionProps {
         buildNotes()
         buildSearch()
         buildSymbols()
-        for layer in [screen, book, notes, search, thoughts, hourglass, celebration] {
+        for layer in [screen, portraitLight, book, notes, search, thoughts, hourglass, celebration] {
             layer.isHidden = true
             root.addSublayer(layer)
         }
     }
 
-    func show(_ scene: Scene?) {
-        screen.isHidden = scene != .monitor
+    func show(_ scene: Scene?, usingComputerPortrait: Bool) {
+        screen.isHidden = scene != .monitor || usingComputerPortrait
+        portraitLight.isHidden = scene != .monitor || !usingComputerPortrait
         book.isHidden = scene != .reading
         notes.isHidden = scene != .writing
         search.isHidden = scene != .search
         thoughts.isHidden = scene != .thinking
         hourglass.isHidden = scene != .waiting
         celebration.isHidden = scene != .celebration
-        for layer in [scanLine, cursor, turningPage, pencil, ink, magnifier, thoughts, hourglass] + sparks {
+        for layer in [scanLine, cursor, portraitLight, turningPage, pencil, ink, magnifier, thoughts, hourglass] + sparks {
             layer.removeAllAnimations()
         }
 
         switch scene {
         case .monitor:
-            let sweep = repeatAnimation("position.y", values: [22, 5, 22], duration: 3.6)
-            scanLine.add(sweep, forKey: "sweep")
-            cursor.add(repeatAnimation("position.x", values: [9, 19, 12, 9], duration: 3.6), forKey: "track")
+            if usingComputerPortrait {
+                portraitLight.add(repeatAnimation("opacity", values: [0.45, 1, 0.45], duration: 2.2),
+                                  forKey: "computerLight")
+            } else {
+                scanLine.add(repeatAnimation("position.y", values: [22, 5, 22], duration: 3.6), forKey: "sweep")
+                cursor.add(repeatAnimation("position.x", values: [9, 19, 12, 9], duration: 3.6), forKey: "track")
+            }
         case .reading:
             let turn = repeatAnimation("transform.scale.x", values: [1, 1, 0.05, -0.85, -0.85], duration: 3.7)
             turn.keyTimes = [0, 0.72, 0.81, 0.93, 1]
@@ -88,6 +94,14 @@ final class DogActionProps {
     }
 
     private func buildMonitor() {
+        portraitLight.frame = CGRect(x: 61, y: 30, width: 5, height: 5)
+        portraitLight.backgroundColor = NSColor(hex: 0x9ADAFB).cgColor
+        portraitLight.cornerRadius = 2.5
+        portraitLight.shadowColor = NSColor(hex: 0x56BCF0).cgColor
+        portraitLight.shadowRadius = 2
+        portraitLight.shadowOpacity = 0.85
+        portraitLight.shadowOffset = .zero
+
         screen.frame = CGRect(x: 36, y: 13, width: 38, height: 34)
         screen.addSublayer(box(CGRect(x: 13, y: 0, width: 15, height: 3), color: 0x527493, radius: 1.4))
         screen.addSublayer(box(CGRect(x: 17, y: 2, width: 7, height: 6), color: 0x527493, radius: 1))

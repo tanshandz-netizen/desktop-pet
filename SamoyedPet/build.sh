@@ -16,7 +16,9 @@ swiftc -O -swift-version 5 -parse-as-library \
 
 cp "$BUILD/SamoyedPet" "$APP/Contents/MacOS/SamoyedPet"
 cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
-cp "$DIR/Resources/samoyed.png" "$DIR/Resources/status.json" "$APP/Contents/Resources/"
+cp "$DIR/Resources/samoyed.png" "$DIR/Resources/samoyed-seated.png" \
+  "$DIR/Resources/samoyed-lying.png" "$DIR/Resources/samoyed-at-computer.png" \
+  "$DIR/Resources/status.json" "$APP/Contents/Resources/"
 
 # App 图标（启动台里显示萨摩耶头像）
 ICONSET="$BUILD/AppIcon.iconset"
