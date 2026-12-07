@@ -739,8 +739,8 @@ final class CardView: NSView {
         detail.lineBreakMode = .byTruncatingTail
 
         let refresh = PillButton(title: "刷新", color: Pal.brown, target: self, action: #selector(tapRefresh))
-        let screenOff = PillButton(title: "关屏", color: Pal.brown, target: self, action: #selector(tapScreenOff))
-        screenOff.toolTip = "关闭所有屏幕（含外接显示器），任务继续运行；动鼠标或按键即可亮屏"
+        let screenOff = PillButton(title: "黑屏", color: Pal.brown, target: self, action: #selector(tapScreenOff))
+        screenOff.toolTip = "所有屏幕（含外接显示器）变全黑，不锁屏，任务继续运行；点小狗即可恢复"
         let quit = PillButton(title: "退出", color: NSColor(hex: 0xB5603F), target: self, action: #selector(tapQuit))
         loginBox.controlSize = .small
         loginBox.font = .systemFont(ofSize: 11)
@@ -947,7 +947,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         card = CardView(frame: NSRect(x: 0, y: 0, width: CardView.width, height: 140))
         card.onRefresh = { [weak self] in self?.store.refreshNow() }
         card.onQuit = { NSApp.terminate(nil) }
-        card.onScreenOff = { [weak self] in self?.hideCard(); ScreenOffMode.shared.start() }
+        card.onScreenOff = { [weak self] in self?.hideCard(); BlackoutMode.shared.start() }
+        BlackoutMode.shared.onChange = { [weak self] on in self?.blackoutChanged(on) }
         cardPanel = FloatingPanel(size: card.frame.size)
         cardPanel.hasShadow = true
         cardPanel.contentView = card
@@ -1059,7 +1060,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: 卡片
 
-    private func toggleCard() { cardPanel.isVisible ? hideCard() : showCard() }
+    private func toggleCard() {
+        if BlackoutMode.shared.isActive { BlackoutMode.shared.stop(); return }   // 黑屏时点小狗 = 恢复
+        cardPanel.isVisible ? hideCard() : showCard()
+    }
+
+    /// 黑屏期间小狗/卡片要浮在黑色遮罩之上
+    private func blackoutChanged(_ on: Bool) {
+        let level: NSWindow.Level = on ? BlackoutMode.aboveOverlayLevel : .floating
+        for p in [petPanel, cardPanel, activityPanel] { p?.level = level }
+        if on { hideCard(); petPanel.orderFrontRegardless() }
+    }
 
     private func showCard() {
         store.trackTasks(true)
@@ -1103,7 +1114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         let refresh = menu.addItem(withTitle: "刷新状态", action: #selector(menuRefresh), keyEquivalent: "")
         refresh.target = self
-        let off = menu.addItem(withTitle: "关闭屏幕（任务继续跑）", action: #selector(menuScreenOff), keyEquivalent: "")
+        let black = menu.addItem(withTitle: BlackoutMode.shared.isActive ? "恢复屏幕" : "黑屏（不锁屏，任务继续跑）",
+                                 action: #selector(menuBlackout), keyEquivalent: "")
+        black.target = self
+        let off = menu.addItem(withTitle: "关闭显示器（会锁屏）", action: #selector(menuScreenOff), keyEquivalent: "")
         off.target = self
         let followMuse = menu.addItem(withTitle: "跟随 Muse 工作状态", action: #selector(toggleMuseStatus), keyEquivalent: "")
         followMuse.target = self
@@ -1205,6 +1219,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.refreshNow()
     }
     @objc private func menuScreenOff() { ScreenOffMode.shared.start() }
+    @objc private func menuBlackout() {
+        if BlackoutMode.shared.isActive { BlackoutMode.shared.stop() } else { BlackoutMode.shared.start() }
+    }
     @objc private func menuQuit() { NSApp.terminate(nil) }
 }
 
@@ -1256,6 +1273,21 @@ enum Main {
             try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?
                 .write(to: URL(fileURLWithPath: CommandLine.arguments[i + 2]))
             return
+        }
+        if CommandLine.arguments.contains("--blackout-test") {   // 自测：黑 2 秒，打印遮罩窗口信息后退出
+            app.setActivationPolicy(.accessory)
+            BlackoutMode.shared.start()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                let info = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
+                    .filter { ($0[kCGWindowOwnerName as String] as? String) == "SamoyedPet" }
+                for w in info {
+                    print("layer", w[kCGWindowLayer as String] ?? "?", "bounds", w[kCGWindowBounds as String] ?? "?",
+                          "sharing", w[kCGWindowSharingState as String] ?? "?", "alpha", w[kCGWindowAlpha as String] ?? "?")
+                }
+                print("screens", NSScreen.screens.count, "active", BlackoutMode.shared.isActive)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) { BlackoutMode.shared.stop(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { exit(0) } }
+            app.run(); return
         }
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
