@@ -11,8 +11,8 @@ rm -rf "$APP"
 mkdir -p "$BUILD" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 swiftc -O -swift-version 5 -parse-as-library \
   -target "$(uname -m)-apple-macos13.0" \
-  -framework AppKit -framework ApplicationServices -framework ServiceManagement \
-  -o "$BUILD/SamoyedPet" "$DIR/main.swift" "$DIR/MuseStatus.swift" "$DIR/DogActionProps.swift"
+  -framework AppKit -framework ApplicationServices -framework ServiceManagement -framework Vision -framework CoreImage \
+  -o "$BUILD/SamoyedPet" "$DIR/main.swift" "$DIR/MuseStatus.swift" "$DIR/DogActionProps.swift" "$DIR/PetPack.swift"
 
 cp "$BUILD/SamoyedPet" "$APP/Contents/MacOS/SamoyedPet"
 cp "$DIR/Info.plist" "$APP/Contents/Info.plist"
@@ -29,6 +29,7 @@ for s in 16 32 64 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null || echo "（图标生成失败，不影响使用）"
 
-codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
+# 固定签名要求（只认 Bundle ID）：以后重新编译安装，系统“辅助功能”授权不会再失效
+codesign --force --deep -s - -r="designated => identifier \"com.muse.samoyedpet\"" "$APP" >/dev/null 2>&1 || true
 xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
 echo "已生成：$APP"

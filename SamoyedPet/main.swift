@@ -156,12 +156,6 @@ final class StatusStore {
 
 // MARK: - 小狗（同一张 PNG + Core Animation）
 
-private func loadDogImage(_ name: String) -> CGImage? {
-    guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
-          let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-    return CGImageSourceCreateImageAtIndex(src, 0, nil)
-}
-
 /// 取原图某点的毛色，用来做眨眼的“眼皮”，保证颜色和这只狗完全一致。
 private func sampleColor(_ img: CGImage, x: Int, y: Int) -> NSColor {
     var px = [UInt8](repeating: 0, count: 4)
@@ -241,10 +235,7 @@ final class DogView: NSView {
     }
 
     private enum Portrait: String, CaseIterable {
-        case front = "samoyed"
-        case seated = "samoyed-seated"
-        case lying = "samoyed-lying"
-        case computer = "samoyed-at-computer"
+        case front, seated, lying, computer
     }
 
     private let portraits: [Portrait: CGImage]
@@ -269,11 +260,14 @@ final class DogView: NSView {
     var onDragEnd: (() -> Void)?
     var onContextMenu: ((NSEvent) -> Void)?
 
-    override init(frame frameRect: NSRect) {
+    private let pack: PetPack
+
+    init(frame frameRect: NSRect, pack: PetPack = .builtin) {
+        self.pack = pack
         portraits = Dictionary(uniqueKeysWithValues: Portrait.allCases.compactMap { portrait in
-            loadDogImage(portrait.rawValue).map { (portrait, $0) }
+            pack.image(portrait.rawValue).map { (portrait, $0) }
         })
-        let fur = portraits[.front].map { sampleColor($0, x: 250, y: 96) } ?? .white
+        let fur = portraits[.front].map { sampleColor($0, x: pack.fur.x, y: pack.fur.y) } ?? .white
         lidL = EyelidLayer(color: fur)
         lidR = EyelidLayer(color: fur)
         super.init(frame: frameRect)
@@ -282,6 +276,7 @@ final class DogView: NSView {
         buildLayers()
     }
     required init?(coder: NSCoder) { fatalError() }
+    override init(frame frameRect: NSRect) { fatalError("use init(frame:pack:)") }
 
     override var isFlipped: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -404,13 +399,7 @@ final class DogView: NSView {
 
     private func placeLids(in frame: CGRect, sourceWidth: CGFloat, mirrored: Bool) {
         // Eye centers and sizes are measured on each transparent cutout.
-        let eyes: [(CGFloat, CGFloat, CGFloat, CGFloat)]
-        switch portrait {
-        case .front: eyes = [(208, 152, 52, 46), (297, 147, 52, 46)]
-        case .seated: eyes = [(67, 85, 26, 28), (131, 89, 29, 28)]
-        case .computer: eyes = [(171, 130, 29, 29), (231, 129, 21, 25)]
-        case .lying: eyes = []
-        }
+        let eyes = pack.eyes(portrait.rawValue).filter { $0.count == 4 }.map { ($0[0], $0[1], $0[2], $0[3]) }
         lidL.isHidden = eyes.isEmpty
         lidR.isHidden = eyes.isEmpty
         let scale = frame.width / sourceWidth
@@ -940,7 +929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clickMonitors: [Any] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        dogView = DogView(frame: NSRect(origin: .zero, size: DogView.size))
+        dogView = DogView(frame: NSRect(origin: .zero, size: DogView.size), pack: PetLibrary.active())
         petPanel = FloatingPanel(size: DogView.size)
         petPanel.hasShadow = false
         petPanel.contentView = dogView
@@ -957,10 +946,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cardPanel.hasShadow = true
         cardPanel.contentView = card
 
-        dogView.apply(.idle)
-        dogView.onClick = { [weak self] in self?.toggleCard() }
-        dogView.onDragEnd = { [weak self] in self?.dragEnded() }
-        dogView.onContextMenu = { [weak self] e in self?.showMenu(e) }
+        wireDog()
+        dogView.apply(store.current.state, activity: store.current.activity)
 
         store.onChange = { [weak self] s in self?.statusChanged(s) }
         store.start()
@@ -988,6 +975,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self = self, self.cardPanel.isVisible else { return }
             self.card.update(self.store.current)
         }
+    }
+
+    private func wireDog() {
+        dogView.onClick = { [weak self] in self?.toggleCard() }
+        dogView.onDragEnd = { [weak self] in self?.dragEnded() }
+        dogView.onContextMenu = { [weak self] e in self?.showMenu(e) }
+    }
+
+    /// 换宠物：新建一个 DogView 换进同一个窗口，位置/卡片/状态都不动。
+    private func switchPet(_ pack: PetPack) {
+        PetLibrary.setActive(pack)
+        dogView = DogView(frame: NSRect(origin: .zero, size: DogView.size), pack: pack)
+        petPanel.contentView = dogView
+        wireDog()
+        dogView.apply(store.current.state, activity: store.current.activity)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -1099,11 +1101,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         followMuse.target = self
         followMuse.state = UserDefaults.standard.bool(forKey: MuseStatus.preference) ? .on : .off
         menu.addItem(.separator())
+        let petsItem = NSMenuItem(title: "更换宠物", action: nil, keyEquivalent: "")
+        let petsMenu = NSMenu()
+        let activeID = PetLibrary.active().id
+        for pack in PetLibrary.all() {
+            let item = petsMenu.addItem(withTitle: pack.name, action: #selector(menuPickPet(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pack.id
+            item.state = pack.id == activeID ? .on : .off
+        }
+        petsMenu.addItem(.separator())
+        petsMenu.addItem(withTitle: "用照片创建新宠物…", action: #selector(menuCreatePet), keyEquivalent: "").target = self
+        if PetLibrary.all().count > 1 {
+            petsMenu.addItem(withTitle: "删除当前自定义宠物", action: #selector(menuDeletePet), keyEquivalent: "").target = self
+        }
+        petsItem.submenu = petsMenu
+        menu.addItem(petsItem)
+        menu.addItem(.separator())
         let quit = menu.addItem(withTitle: "退出", action: #selector(menuQuit), keyEquivalent: "")
         quit.target = self
         NSMenu.popUpContextMenu(menu, with: event, for: dogView)
     }
     @objc private func menuRefresh() { store.refreshNow() }
+
+    @objc private func menuPickPet(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String, let pack = PetLibrary.all().first(where: { $0.id == id }) else { return }
+        switchPet(pack)
+    }
+
+    @objc private func menuCreatePet() {
+        DispatchQueue.main.async { [weak self] in
+            PetCreator.run { pack in self?.switchPet(pack) }
+        }
+    }
+
+    @objc private func menuDeletePet() {
+        let current = PetLibrary.active()
+        guard current.dir != nil else { return }
+        PetLibrary.delete(current)
+        switchPet(.builtin)
+    }
 
     @objc private func toggleMuseStatus() {
         let defaults = UserDefaults.standard
@@ -1127,7 +1164,7 @@ func renderSnapshots(to dir: String) {
         try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/" + name))
     }
     for st in [PetState.running, .idle, .waiting, .done] {
-        let v = DogView(frame: NSRect(origin: .zero, size: DogView.size))
+        let v = DogView(frame: NSRect(origin: .zero, size: DogView.size), pack: PetLibrary.active())
         v.apply(st)
         let scale = 6
         let w = Int(DogView.size.width) * scale, h = Int(DogView.size.height) * scale
@@ -1160,6 +1197,12 @@ enum Main {
         let app = NSApplication.shared
         if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
             renderSnapshots(to: CommandLine.arguments[i + 1]); return
+        }
+        if let i = CommandLine.arguments.firstIndex(of: "--cutout"), i + 2 < CommandLine.arguments.count {
+            guard let img = PhotoCutout.make(from: URL(fileURLWithPath: CommandLine.arguments[i + 1])) else { print("cutout failed"); exit(1) }
+            try? NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?
+                .write(to: URL(fileURLWithPath: CommandLine.arguments[i + 2]))
+            return
         }
         app.setActivationPolicy(.accessory)
         let delegate = AppDelegate()
