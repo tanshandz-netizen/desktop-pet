@@ -1112,8 +1112,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         petsMenu.addItem(.separator())
         petsMenu.addItem(withTitle: "用照片创建新宠物…", action: #selector(menuCreatePet), keyEquivalent: "").target = self
-        if PetLibrary.all().count > 1 {
-            petsMenu.addItem(withTitle: "删除当前自定义宠物", action: #selector(menuDeletePet), keyEquivalent: "").target = self
+        let custom = PetLibrary.all().filter { $0.dir != nil }
+        if !custom.isEmpty {
+            // 不管现在换的是哪只，都能给任意一只自定义宠物改名 / 删除
+            for (title, action) in [("重命名…", #selector(menuRenamePet(_:))), ("删除…", #selector(menuDeletePet(_:)))] {
+                let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+                let sub = NSMenu()
+                for pack in custom {
+                    let item = sub.addItem(withTitle: pack.name, action: action, keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = pack.id
+                }
+                parent.submenu = sub
+                petsMenu.addItem(.separator())
+                petsMenu.addItem(parent)
+            }
         }
         petsItem.submenu = petsMenu
         menu.addItem(petsItem)
@@ -1135,11 +1148,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func menuDeletePet() {
-        let current = PetLibrary.active()
-        guard current.dir != nil else { return }
-        PetLibrary.delete(current)
-        switchPet(.builtin)
+    @objc private func menuRenamePet(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let target = PetLibrary.all().first(where: { $0.id == id && $0.dir != nil }) else { return }
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "给「\(target.name)」改个名字"
+            alert.addButton(withTitle: "保存")
+            alert.addButton(withTitle: "取消")
+            let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
+            field.stringValue = target.name
+            alert.accessoryView = field
+            alert.window.initialFirstResponder = field
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            if PetLibrary.rename(target, to: field.stringValue) == nil {
+                let a = NSAlert(); a.messageText = "名字不能为空"; a.runModal()
+            }
+        }
+    }
+
+    @objc private func menuDeletePet(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let target = PetLibrary.all().first(where: { $0.id == id && $0.dir != nil }) else { return }
+        DispatchQueue.main.async { [weak self] in
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "删除「\(target.name)」？"
+            alert.informativeText = "这只宠物的图片会被删除，不能恢复。"
+            alert.alertStyle = .warning
+            alert.addButton(withTitle: "删除")
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            let wasActive = PetLibrary.active().id == target.id
+            PetLibrary.delete(target)
+            if wasActive { self?.switchPet(.builtin) }
+        }
     }
 
     @objc private func toggleMuseStatus() {

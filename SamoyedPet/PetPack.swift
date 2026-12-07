@@ -88,6 +88,20 @@ enum PetLibrary {
         }
     }
 
+    /// 改名：只改 pet.json 里的 name（文件夹 id 不变，所以位置/选择都保持）。
+    static func rename(_ pack: PetPack, to newName: String) -> PetPack? {
+        guard let dir = pack.dir else { return nil }
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
+        let url = dir.appendingPathComponent("pet.json")
+        guard let data = try? Data(contentsOf: url),
+              var obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        obj["name"] = name
+        guard let out = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]),
+              (try? out.write(to: url)) != nil else { return nil }
+        return PetPack.load(from: dir)
+    }
+
     /// 保存一个新宠物；eyes 是 512 画布里的左右眼中心。
     static func save(name: String, cutout: CGImage, leftEye: CGPoint, rightEye: CGPoint) throws -> PetPack {
         let base = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -121,14 +135,20 @@ enum PetLibrary {
 
 enum PhotoCutout {
     /// 返回 512×512 的透明抠图：动物水平居中、脚底在 y≈495、总高约 475（和内置萨摩耶同一布局）。
-    static func make(from url: URL) -> CGImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let raw = CGImageSourceCreateThumbnailAtIndex(src, 0, [
-                kCGImageSourceCreateThumbnailWithTransform: true,   // 按 EXIF 摆正方向
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: 1600,
-              ] as CFDictionary) else { return nil }
-        let masked = visionCutout(raw) ?? floodCutout(raw)
+    static func make(from url: URL) -> CGImage? { loadPhoto(url).flatMap(make(from:)) }
+
+    /// 读照片（按 EXIF 摆正方向，最长边 1600）。
+    static func loadPhoto(_ url: URL) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, [
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 1600,
+        ] as CFDictionary)
+    }
+
+    static func make(from photo: CGImage) -> CGImage? {
+        let masked = visionCutout(photo) ?? floodCutout(photo)
         return masked.flatMap(normalize)
     }
 
@@ -179,6 +199,30 @@ enum PhotoCutout {
         return out.makeImage()
     }
 
+    /// 把面积不到最大连通块 8% 的孤立碎块清成透明。
+    static func removeSpecks(_ buf: inout [UInt8], _ w: Int, _ h: Int) {
+        var label = [Int32](repeating: 0, count: w * h)
+        var sizes: [Int] = [0]
+        var stack = [Int]()
+        for start in 0..<(w * h) where label[start] == 0 && buf[start * 4 + 3] > 24 {
+            let id = Int32(sizes.count)
+            sizes.append(0)
+            label[start] = id; stack.append(start)
+            while let i = stack.popLast() {
+                sizes[Int(id)] += 1
+                let x = i % w, y = i / w
+                for (nx, ny) in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] where nx >= 0 && ny >= 0 && nx < w && ny < h {
+                    let j = ny * w + nx
+                    if label[j] == 0 && buf[j * 4 + 3] > 24 { label[j] = id; stack.append(j) }
+                }
+            }
+        }
+        guard let biggest = sizes.max(), biggest > 0 else { return }
+        for i in 0..<(w * h) where label[i] != 0 && Double(sizes[Int(label[i])]) < Double(biggest) * 0.08 {
+            buf[i * 4] = 0; buf[i * 4 + 1] = 0; buf[i * 4 + 2] = 0; buf[i * 4 + 3] = 0
+        }
+    }
+
     /// 裁到不透明内容的包围盒，等比缩放进 (315×475) 的框，脚底对齐 y=495，水平居中到 x=257。
     static func normalize(_ image: CGImage) -> CGImage? {
         let w = image.width, h = image.height
@@ -187,6 +231,8 @@ enum PhotoCutout {
                                   space: CGColorSpaceCreateDeviceRGB(),
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        // 先去掉零星的小碎块（抠图残留的斑点），只保留主体，这样“尺寸”只由宠物本身决定
+        removeSpecks(&buf, w, h)
         var minX = w, maxX = -1, minY = h, maxY = -1
         for y in 0..<h { for x in 0..<w where buf[(y * w + x) * 4 + 3] > 24 {
             minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
@@ -194,7 +240,10 @@ enum PhotoCutout {
         guard maxX > minX, maxY > minY else { return nil }
         // buf 的行 0 是图像顶部（CGContext 默认原点在左下，但 draw 后按位图行序存放：行 0 = 顶部）
         let box = CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
-        guard let cropped = ctx.makeImage()?.cropping(to: box) else { return nil }
+        guard let cleaned = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                      space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage(),
+              let cropped = cleaned.cropping(to: box) else { return nil }
 
         let maxW: CGFloat = 330, maxH: CGFloat = 475
         let s = min(maxW / box.width, maxH / box.height)
@@ -228,14 +277,24 @@ final class PetCreator: NSObject, NSWindowDelegate {
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let cut = PhotoCutout.make(from: url) else {
-            let a = NSAlert(); a.messageText = "没能从这张照片里抠出宠物"
-            a.informativeText = "换一张背景简单、宠物完整出现在画面里的照片试试。"; a.runModal(); return
+        guard let photo = PhotoCutout.loadPhoto(url) else {
+            let a = NSAlert(); a.messageText = "打不开这张照片"; a.runModal(); return
         }
-        let c = PetCreator(cutout: cut, suggestedName: url.deletingPathExtension().lastPathComponent, onDone: onDone)
-        current = c
-        c.window.makeKeyAndOrderFront(nil)
+        let name = url.deletingPathExtension().lastPathComponent
+        cropper = CropWindow(photo: photo) { cropped in
+            cropper = nil
+            guard let cut = PhotoCutout.make(from: cropped) else {
+                let a = NSAlert(); a.messageText = "没能从这张照片里抠出宠物"
+                a.informativeText = "换一张背景简单、宠物完整出现在画面里的照片，或者裁得更紧一点试试。"; a.runModal(); return
+            }
+            let c = PetCreator(cutout: cut, suggestedName: name, onDone: onDone)
+            current = c
+            c.window.makeKeyAndOrderFront(nil)
+        }
+        cropper?.show()
     }
+    private static var cropper: CropWindow?
+    static func cancelCrop() { cropper = nil }
 
     private init(cutout: CGImage, suggestedName: String, onDone: @escaping (PetPack) -> Void) {
         self.cutout = cutout
@@ -347,5 +406,126 @@ final class EyePickerView: NSView {
         let k = 512 / bounds.width
         points.append(CGPoint(x: p.x * k, y: p.y * k))
         onChange?()
+    }
+}
+
+
+// MARK: - 裁剪：拖出要保留的部分（不拖就是整张）
+
+final class CropView: NSView {
+    var image: CGImage? { didSet { needsDisplay = true } }
+    private(set) var selection: NSRect?          // 视图坐标
+    override var isFlipped: Bool { true }
+    private var start = NSPoint.zero
+
+    /// 照片在视图里的显示区域（等比居中）。
+    var imageRect: NSRect {
+        guard let img = image else { return bounds }
+        let k = min(bounds.width / CGFloat(img.width), bounds.height / CGFloat(img.height))
+        let w = CGFloat(img.width) * k, h = CGFloat(img.height) * k
+        return NSRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+
+    func clear() { selection = nil; needsDisplay = true }
+
+    /// 选区对应的照片像素矩形；没有有效选区就返回整张。
+    func cropRect() -> CGRect? {
+        guard let img = image else { return nil }
+        let full = CGRect(x: 0, y: 0, width: img.width, height: img.height)
+        guard let sel = selection, sel.width > 12, sel.height > 12 else { return full }
+        let r = imageRect, k = CGFloat(img.width) / r.width
+        return CGRect(x: (sel.minX - r.minX) * k, y: (sel.minY - r.minY) * k,
+                      width: sel.width * k, height: sel.height * k).intersection(full)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor(hex: 0x2B2B30).setFill(); bounds.fill()
+        guard let image = image, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let r = imageRect
+        ctx.saveGState()
+        ctx.translateBy(x: r.minX, y: r.maxY); ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: r.width, height: r.height))
+        ctx.restoreGState()
+        guard let sel = selection else { return }
+        NSColor(white: 0, alpha: 0.55).setFill()
+        let path = NSBezierPath(rect: r)
+        path.append(NSBezierPath(rect: sel))
+        path.windingRule = .evenOdd
+        path.fill()
+        NSColor.white.setStroke()
+        let b = NSBezierPath(rect: sel); b.lineWidth = 1.5; b.stroke()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        start = clamp(convert(event.locationInWindow, from: nil))
+        selection = nil
+        needsDisplay = true
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        let p = clamp(convert(event.locationInWindow, from: nil))
+        selection = NSRect(x: min(start.x, p.x), y: min(start.y, p.y), width: abs(p.x - start.x), height: abs(p.y - start.y))
+        needsDisplay = true
+    }
+
+    private func clamp(_ p: NSPoint) -> NSPoint {
+        let r = imageRect
+        return NSPoint(x: min(max(p.x, r.minX), r.maxX), y: min(max(p.y, r.minY), r.maxY))
+    }
+}
+
+final class CropWindow: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private let cropView = CropView()
+    private let photo: CGImage
+    private let onDone: (CGImage) -> Void
+    private var finished = false
+
+    init(photo: CGImage, onDone: @escaping (CGImage) -> Void) {
+        self.photo = photo
+        self.onDone = onDone
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 640),
+                          styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init()
+        window.title = "裁剪照片"
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+        let content = window.contentView!
+
+        let hint = NSTextField(wrappingLabelWithString: "在照片上拖出要保留的部分（比如只要宠物）。不拖的话就用整张照片。")
+        hint.frame = NSRect(x: 20, y: 598, width: 600, height: 34)
+        content.addSubview(hint)
+
+        cropView.frame = NSRect(x: 20, y: 70, width: 600, height: 520)
+        cropView.image = photo
+        content.addSubview(cropView)
+
+        let reset = NSButton(title: "重新选", target: self, action: #selector(reset))
+        reset.frame = NSRect(x: 20, y: 22, width: 90, height: 30)
+        content.addSubview(reset)
+        let next = NSButton(title: "下一步：抠图", target: self, action: #selector(next))
+        next.bezelStyle = .rounded
+        next.keyEquivalent = "\r"
+        next.frame = NSRect(x: 480, y: 22, width: 140, height: 32)
+        content.addSubview(next)
+    }
+
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func reset() { cropView.clear() }
+
+    @objc private func next() {
+        guard let rect = cropView.cropRect(), let cropped = photo.cropping(to: rect) else { return }
+        finished = true
+        window.close()
+        onDone(cropped)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        if !finished { finished = true; PetCreator.cancelCrop() }
     }
 }
