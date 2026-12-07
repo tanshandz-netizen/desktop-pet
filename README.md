@@ -1,30 +1,53 @@
-# SamoyedPet
+# SamoyedPet · 桌面萨摩耶
 
-一只常驻 macOS 桌面的白色萨摩耶。它通过动画和状态点显示任务进展，点击小狗可以查看详情。
+一只常驻 macOS 桌面的白色萨摩耶。它用动画和状态点显示任务进展，点一下就能看到当前任务和详情。
+
+## 小狗的四种状态
+
+| 待机 | 工作中 | 等待中 | 已完成 |
+| :---: | :---: | :---: | :---: |
+| <img src="docs/images/dog-idle.png" width="150" alt="灰色状态点的待机萨摩耶"> | <img src="docs/images/dog-running.png" width="150" alt="绿色状态点的工作中萨摩耶，坐在笔记本电脑后"> | <img src="docs/images/dog-waiting.png" width="150" alt="橙色状态点的等待中萨摩耶"> | <img src="docs/images/dog-done.png" width="150" alt="青绿色状态点的已完成萨摩耶"> |
+| 轻晃、眨眼 | 两只爪子交替敲键盘 | 加快轻晃和眨眼的节奏 | 跳两下 |
 
 ## 安装
 
-需要 macOS 13 或更新版本，以及 Xcode Command Line Tools。如未安装命令行工具，先运行 `xcode-select --install`。然后在仓库根目录运行：
+需要 **macOS 13 或更新版本**以及 **Xcode Command Line Tools**。如果还没装命令行工具，先在终端运行 `xcode-select --install`，等安装完成后再继续。
+
+在终端执行以下命令下载并安装：
 
 ```bash
+git clone https://github.com/tanshandz-netizen/desktop-pet.git
+cd desktop-pet
 ./SamoyedPet/install.sh
 ```
 
-脚本会编译应用、安装到 `~/Applications/SamoyedPet.app` 并打开。以后可以用聚焦搜索打开 SamoyedPet，也可以运行 `open ~/Applications/SamoyedPet.app`。
+也可以直接下载 ZIP，解压后在项目目录运行 `./SamoyedPet/install.sh`。[下载源码 ZIP](https://github.com/tanshandz-netizen/desktop-pet/archive/refs/heads/main.zip)
 
-## 使用
+脚本会编译应用，安装到 `~/Applications/SamoyedPet.app` 并打开。之后按 **⌘ + 空格**，搜索 **SamoyedPet** 即可重新打开。
 
-- 点击小狗打开或收起详情卡，点击外面也可以收起。
-- 拖动小狗可以移动它，应用会记住位置。
-- 绿色表示工作中，小狗会敲键盘。橙色表示等待。青绿色表示完成，小狗会跳两下。灰色表示待机。
-- 详情卡提供刷新、退出和开机启动选项。右键小狗也可以刷新或退出。
+## 使用详情卡
+
+<img src="docs/images/card.png" width="320" alt="SamoyedPet 详情卡，显示任务名称、工作状态、最近活动时间和操作按钮">
+
+- **查看任务**。单击小狗打开详情卡，点击外面即可收起。卡片显示任务名称、当前状态、最近活动时间和进展。
+- **移动小狗**。按住小狗拖到新位置，应用会记住它的位置。
+- **刷新或退出**。使用卡片上的按钮，也可以右键小狗打开菜单。
+- **开机启动**。在详情卡勾选「开机启动」，下次登录 macOS 时自动打开。
 
 ## 更新任务状态
 
-应用每两秒读取一次 `~/Library/Application Support/SamoyedPet/status.json`，包含任务名 `current_task`、状态 `status`、详情 `detail` 和 ISO 8601 格式的活动时间 `last_activity`。状态值为 `running`、`waiting`、`done` 或 `idle`。首次使用时会显示内置示例。
-
-可在仓库根目录用 Python 3 写入状态：
+想让小狗显示你自己的任务，可以在项目目录运行以下命令。需要 Python 3。
 
 ```bash
 python3 update-status.py --task "整理项目资料" --status running --detail "正在检查文件"
+python3 update-status.py --status done --detail "资料已经整理完毕"
 ```
+
+应用每两秒读取一次 `~/Library/Application Support/SamoyedPet/status.json`。首次运行时会显示内置示例。也可以让你自己的脚本写入同一个文件。
+
+| 字段 | 内容 |
+| --- | --- |
+| `current_task` | 任务名称 |
+| `status` | `idle` 待机、`running` 工作中、`waiting` 等待中、`done` 已完成 |
+| `detail` | 进展说明 |
+| `last_activity` | 最近活动时间，使用 ISO 8601 格式 |
